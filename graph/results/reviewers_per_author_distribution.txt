@@ -1,0 +1,8 @@
+n_entities=112
+min=1
+median=1.0
+mean=1.02
+max=2
+# histogram: count -> number of entities with that count
+1	110
+2	2

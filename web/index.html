@@ -1,0 +1,220 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ionize — the author–reviewer graph</title>
+<style>
+  :root { --ink: #1d2530; --mut: #6b7684; --acc: #b4552d; --bg: #f6f4ef; --card: #fffdf8; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 2rem; font: 15px/1.5 system-ui, sans-serif;
+         color: var(--ink); background: var(--bg); max-width: 880px; margin-inline: auto; }
+  h1 { font-size: 1.5rem; margin: 0 0 .2rem; }
+  h2 { font-size: 1.05rem; margin: 0 0 .8rem; }
+  p.sub { color: var(--mut); margin-top: 0; }
+  section { background: var(--card); border: 1px solid #e5e0d5; border-radius: 10px;
+            padding: 1.1rem 1.3rem; margin: 1.2rem 0; }
+  .row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
+  select { flex: 1; min-width: 240px; padding: .45rem .6rem; border: 1px solid #d8d2c4;
+           border-radius: 6px; background: #fff; font: inherit; }
+  button { padding: .45rem 1rem; border: 0; border-radius: 6px; background: var(--acc);
+           color: #fff; font: inherit; cursor: pointer; }
+  button:hover { filter: brightness(1.1); }
+  button:disabled { background: #b9b2a4; cursor: wait; }
+  .result { margin-top: .8rem; white-space: pre-wrap; }
+  .result .big { font-size: 1.6rem; font-weight: 600; }
+  .pending { color: var(--mut); }
+  .timing { color: var(--mut); font-size: .85rem; margin-top: .35rem; }
+  .err { color: #a3231f; }
+  #health { font-size: .85rem; color: var(--mut); border: 1px dashed #d8d2c4;
+            border-radius: 6px; padding: .4rem .7rem; display: inline-block; }
+  canvas { margin-top: .8rem; max-width: 100%; }
+  ul { margin: .4rem 0 0; padding-left: 1.1rem; }
+  .pair { padding: .3rem 0; border-bottom: 1px dashed #eee7da; }
+  .pair:last-child { border-bottom: 0; }
+  code { background: #efece4; padding: 0 .3rem; border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<h1>Ionize — the author–reviewer graph</h1>
+<p class="sub">Queries over the graph the RDD job built in the Spark + Ozone cluster.
+Every query is a <b>job</b>: the API queues it (bounded) and answers
+<code>202 + Location</code>; this page polls <code>/query/&lt;id&gt;</code> until done —
+like a real deployment that protects itself instead of running a job per click.</p>
+
+<div id="health">loading health…</div>
+
+<section>
+  <h2>How many reviews does an author have?</h2>
+  <div class="row">
+    <select id="author1"></select>
+    <button id="btn1">Ask the graph</button>
+  </div>
+  <div class="result" id="res1"></div>
+</section>
+
+<section>
+  <h2>Reviewers distribution <small style="color:var(--mut)">(Q1: distinct reviewers per author, whole graph)</small></h2>
+  <div class="row">
+    <select id="author2"></select>
+    <button id="btn2">Plot distribution + this author's reviewers</button>
+  </div>
+  <canvas id="chart" width="560" height="240" hidden></canvas>
+  <div class="result" id="res2"></div>
+  <div class="result" id="res2b"></div>
+</section>
+
+<section>
+  <h2>Recommendations for a user <small style="color:var(--mut)">(users with ≥ 2 common edges)</small></h2>
+  <div class="row">
+    <select id="user3"></select>
+    <button id="btn3">Recommend</button>
+  </div>
+  <div class="result" id="res3"></div>
+</section>
+
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const ms = n => n == null ? "" : n.toLocaleString("en-US") + " ms";
+const timingLine = t => t && t.total_ms != null
+  ? `${ms(t.total_ms)} total · queued ${ms(t.queued_ms)} · computed ${ms(t.compute_ms)}`
+  : "";
+
+async function health() {
+  try {
+    const r = await fetch("/health");
+    $("health").textContent = await r.text();
+  } catch (e) { $("health").textContent = "API unreachable"; }
+}
+setInterval(health, 5000);
+health();
+
+async function fill(select, url) {
+  const list = await (await fetch(url)).json();
+  select.innerHTML = list.map(x =>
+    `<option value="${x.id}">${x.name ? x.name + " (" + x.id + ")" : x.id}</option>`).join("");
+}
+fill($("author1"), "/authors");
+fill($("author2"), "/authors");
+fill($("user3"), "/users");
+
+function busy(res, label) {
+  const t0 = performance.now();
+  res.className = "result pending";
+  const tick = setInterval(() => {
+    res.textContent = `${label}… (${((performance.now() - t0) / 1000).toFixed(1)}s)`;
+  }, 200);
+  return { tick, t0, stop: () => clearInterval(tick) };
+}
+
+async function ask(query, param, res, render) {
+  const b = busy(res, "job queued");
+  const btn = res.closest("section").querySelector("button");
+  btn.disabled = true;
+  try {
+    const r = await fetch("/query", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(param ? { query, param } : { query }),
+    });
+    if (r.status === 503) {
+      const d = await r.json();
+      b.stop(); btn.disabled = false;
+      res.className = "result err";
+      res.textContent = `${d.error} (503 + Retry-After — backpressure, the queue is bounded)`;
+      return;
+    }
+    if (!r.ok) {
+      const d = await r.json();
+      b.stop(); btn.disabled = false;
+      res.className = "result err";
+      res.textContent = `HTTP ${r.status}: ${d.error || "failed"}`;
+      return;
+    }
+    const job = (await r.json()).job_id;
+    for (;;) {
+      const d = await (await fetch("/query/" + job)).json();
+      if (d.status === "running") res.textContent = `running… (${((performance.now() - b.t0) / 1000).toFixed(1)}s)`;
+      if (d.status === "done") {
+        b.stop(); btn.disabled = false;
+        const wall = Math.round(performance.now() - b.t0);
+        res.className = "result";
+        render(d);
+        res.insertAdjacentHTML("beforeend",
+          `<div class="timing">your click → result: ${ms(wall)} · server: ${timingLine(d.timing)}</div>`);
+        return;
+      }
+      await new Promise(r => setTimeout(r, 400));
+    }
+  } catch (e) {
+    b.stop(); btn.disabled = false;
+    res.className = "result err";
+    res.textContent = String(e);
+  }
+}
+
+$("btn1").onclick = () =>
+  ask("reviews_of_author", $("author1").value, $("res1"), d => {
+    const a = d.result;
+    $("res1").innerHTML =
+      `<span class="big">${a.reviews.toLocaleString("en-US")}</span> reviews for ` +
+      `<b>${a.name || a.author_id}</b> (${a.distinct_reviewers} distinct reviewer${a.distinct_reviewers === 1 ? "" : "s"})`;
+  });
+
+function drawChart(histogram) {
+  const cv = $("chart"), ctx = cv.getContext("2d");
+  cv.hidden = false;
+  ctx.clearRect(0, 0, cv.width, cv.height);
+  const max = Math.max(...histogram.map(h => h.entities));
+  const W = cv.width, H = cv.height, pad = 40, bw = 120, gap = 40;
+  histogram.forEach((h, i) => {
+    const x = pad + i * (bw + gap), bh = Math.round((H - 2 * pad) * h.entities / max);
+    ctx.fillStyle = "#b4552d";
+    ctx.fillRect(x, H - pad - bh, bw, bh);
+    ctx.fillStyle = "#1d2530";
+    ctx.font = "14px system-ui";
+    ctx.textAlign = "center";
+    ctx.fillText(h.entities.toLocaleString("en-US") + " authors", x + bw / 2, H - pad - bh - 8);
+    ctx.font = "12px system-ui";
+    ctx.fillText(`${h.n} reviewer${h.n === 1 ? "" : "s"}`, x + bw / 2, H - pad + 16);
+  });
+}
+
+$("btn2").onclick = () => {
+  const author = $("author2").value;
+  $("chart").hidden = true;
+  $("res2").innerHTML = "";
+  $("res2b").innerHTML = "";
+  ask("reviewers_distribution", null, $("res2"), d => {
+    drawChart(d.result.histogram);
+    const s = d.result;
+    $("res2").innerHTML =
+      `min ${s.min} · median ${s.median} · mean ${s.mean} · max ${s.max} over ${s.n_entities} authors` +
+      `<div class="timing">server: ${timingLine(d.timing)}</div>`;
+  });
+  ask("reviewers_of_author", author, $("res2b"), d => {
+    const a = d.result;
+    const who = a.reviewers.map(u => `${u.name || u.id} (${u.id})`).join(", ");
+    $("res2b").innerHTML =
+      `<b>${a.name || a.author_id}</b> has ${a.distinct_reviewers} distinct reviewer${a.distinct_reviewers === 1 ? "" : "s"}: ${who}` +
+      `<div class="timing">server: ${timingLine(d.timing)}</div>`;
+  });
+};
+
+$("btn3").onclick = () =>
+  ask("recommendations_for_user", $("user3").value, $("res3"), d => {
+    const r = d.result;
+    if (!r.pairs.length) {
+      $("res3").innerHTML = `${r.name || r.user_id}: ${r.note}`;
+      return;
+    }
+    $("res3").innerHTML = `For <b>${r.name || r.user_id}</b>, users sharing ≥ 2 common edges: ` +
+      r.pairs.map(p =>
+        `<div class="pair">with <b>${p.other_user}</b> (${p.common_edges} common edges) → ` +
+        `recommend author${p.recommended_authors.length === 1 ? "" : "s"} ` +
+        `${p.recommended_authors.join(", ")}</div>`).join("");
+  });
+</script>
+</body>
+</html>

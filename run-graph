@@ -1,0 +1,34 @@
+#!/bin/sh
+# Run the whole assignment pipeline end to end (documented in the README):
+#
+#   1. load the dataset into Ozone (./load-dataset, idempotent)
+#   2. spark-submit the RDD job that builds the author-reviewer graph and
+#      saves the answers under ofs://om/goodreads/graph/
+#   3. fetch the small outputs into ./graph/results/ for the README report
+#
+# Extra spark-submit arguments are forwarded to the job, e.g.:
+#     ./run-graph --k 2
+set -eu
+
+RESULTS="graph/results"
+OUTPUTS="edges edges_extra adjacency reviewers_per_author \
+reviewers_per_author_distribution reviews_per_author \
+reviews_per_author_distribution common_pairs_pure \
+common_pairs_augmented recommendations"
+
+echo "== loading dataset into Ozone =="
+./load-dataset
+
+echo "== spark-submit: author_reviewer_graph.py $* =="
+docker compose exec -T spark-master /opt/spark/bin/spark-submit \
+    --master spark://spark-master:7077 \
+    /graph/author_reviewer_graph.py "$@"
+
+echo "== fetching results into $RESULTS =="
+mkdir -p "$RESULTS"
+for name in $OUTPUTS; do
+    docker compose exec -T om sh -c \
+        "ozone fs -cat 'ofs://om/goodreads/graph/$name/part-*'" \
+        > "$RESULTS/$name.txt"
+done
+ls -la "$RESULTS"

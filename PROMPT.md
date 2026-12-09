@@ -119,3 +119,180 @@ Decisions:
   ~45 s, `./load-dataset` overwrites cleanly, and the pyspark smoke test
   counts 6608 lines across the 4 CSVs (1652 in reviews.csv) through
   `ofs://om` from the 3-executor cluster.
+
+## Interaction 6 - complete the assignment: the RDD graph
+
+This is an assigment from the univesity. you can find the assignment at the
+assignment section of the README. Also the prompts and interactions that
+has been used so far at PROMPT.md where the meaningful interations has to
+be logged. I would like the assingment to be completed with the queries
+asked:
+
+> - Using `RDD` primitives, generate (and save) the resulting graph between authors and
+>   reviewers. Regarding the graph structure:
+>   - What is the distribution of reviewers per author?
+>   - How many reviews does an author have?
+>   - What recommendation would you give to a user who has 2* common edges with another?
+> - Deliverable: Repository + report (notebook, doc, PDF, etc.)
+
+Follow-up answers that shaped the implementation:
+
+- Report format: "The report must be sections in the README.md there is no
+  need for a new file. Also create the jupyter notebook. I want an script
+  to do all of it (documented in the readme) and also a simple notebook to
+  play interactively."
+- Question 3 (analysis showed no user pair shares 2+ common edges on the
+  raw data — max is 1): "Can you alter the data adding some additional file
+  that will make the situation happen".
+- Git: leave the working tree uncommitted.
+
+Decisions:
+
+- The graph is the bipartite author–reviewer graph: an edge `(author,
+  user)` per review. First numbers computed offline (a local python script
+  over the CSVs) as ground truth to verify the Spark job against: 1651
+  reviews, 112 authors, 107 users, 114 distinct edges; 110 authors with 1
+  reviewer and 2 with 2; reviews/author 9–39 mean 14.74; max common edges
+  between two users = 1.
+- `graph/author_reviewer_graph.py`, pure RDD primitives
+  (`map`/`filter`/`distinct`/`groupByKey`/`reduceByKey`/`join`/`flatMap`):
+  CSV parsing with Python's `csv` reader inside `map` (quoted commas),
+  edges saved as an edge list with weights plus an author → reviewers
+  adjacency list under `ofs://om/goodreads/graph/` (replication 3,
+  `coalesce(1)` per output, previous output deleted at start so it is
+  re-runnable). Question 3 runs per author: 2-combinations of its
+  reviewers → `((userA, userB), author)` pairs → groupByKey → count →
+  filter ≥ k → join both users' neighbourhoods → recommend the symmetric
+  difference. Threshold `--k`, default 2 as the assignment says.
+- `./run-graph` does all of it: `./load-dataset` (idempotent) +
+  spark-submit on the cluster + fetching the small outputs into
+  `graph/results/` with `ozone fs -cat`. Documented in the README.
+- Question 3 on the raw data: honest finding first (no pair reaches 2
+  common edges; the 2 pairs with 1 common edge have identical
+  neighbourhoods, so nothing to recommend), then the alteration the user
+  asked for: `extra/make-reviews-extra.py` generates
+  `extra/reviews-extra.csv` — 6 deterministic synthetic reviews between
+  existing users and existing authors (real book_ids from book.csv, review
+  ids 9000000000+) creating 4 user pairs with exactly 2 common edges and
+  non-empty recommendations. It loads into the separate bucket
+  `ofs://om/goodreads/dataset-extra` (load-dataset mounts `./extra` into
+  om), the raw dataset bucket stays pristine, and the job saves both the
+  pure and the augmented graph.
+- Report = README sections (Results: the graph, Q1, Q2, Q3 with tables) +
+  `graph/author_reviewer_graph.ipynb`: the same computation cell by cell
+  (SparkSession on `spark://spark-master:7077`, executed headlessly with
+  `jupyter nbconvert --execute` so it ships with outputs and figures).
+- New `spark-notebook` service: the same Spark image base plus jupyter and
+  matplotlib in a separate `Dockerfile.notebook` (master/workers do not
+  carry them); runs as root to write the `./graph` bind mount, tokenless,
+  port bound to 127.0.0.1. PYTHONPATH points at the image's pyspark/py4j
+  zips since the jupyter kernel is a plain python3 process; HOME=/tmp
+  because the spark user's home is /nonexistent.
+- Bugs hit and fixed along the way: the job read the extra file from the
+  wrong bucket name (load-dataset's `dataset-extra` vs the job's `extra`);
+  `distribution_summary` iterating an RDD instead of collecting it; a
+  f-string precedence bug printing the Q1 histogram; partial outputs of a
+  failed run blocking `saveAsTextFile` (now cleaned at job start); and in
+  the notebook, grouping the weighted `(author, user)` RDD instead of the
+  distinct pairs (Q1 and Q3 were silently wrong until fixed).
+- All results verified: job outputs and executed notebook match the
+  offline ground truth exactly (114/120 edges, Q1 {1: 110, 2: 2}, Q2
+  histogram, 2 raw common-edge pairs, 4 augmented qualifying pairs with
+  the expected recommendations).
+
+## Interaction 7 - REST API + webapp over the queries
+
+> Now I would like to expose those queries as a simple REST API. You can
+> find examples of how I like rest APIs at ~/src/student/sac/sac-strike
+>
+> The idea is to create a simple static webpage that calls the API and get
+> the result simulating interating those queries with a real web
+> application.
+>
+> The idea is that the webapp can set parameters on each query like setting
+> the author from a list to get How many reviews does an author, or
+> selecting a user and get recommendations.
+>
+> Or select an author and plot the distribution of the rewers.
+>
+> In real data this call would be live or queue and answered with polling
+> to avoid the users to overload the system?
+
+Follow-up answers that shaped the implementation:
+
+- Service name: "Instead of restapi ionize-api".
+- Job queue design (asked "How whould you implement the jobs? Will you
+  queue them somewhere and consume?"): chose "Redis-backed jobs" over the
+  in-process stdlib queue.
+- "Add timing to all the queries so the user sees not just the result also
+  how much time they taken."
+- Distribution plot = the global Q1 histogram; one service serving static
+  page + API; async (202 + poll) for every query (the three recommended
+  options confirmed).
+
+Decisions:
+
+- API style follows sac-restad (the base of sac-strike): bottle in a
+  single file (`api/app.py`), resource routes, plain-text `/health`,
+  docstrings with the curl, `X-Response-Time` header via before/after
+  hooks, meaningful status codes (202 + Location, 404 unknown entity/job,
+  422 bad body/query, 503 + Retry-After when the queue is full),
+  python:3.12-slim + uv + bottle + gunicorn (1 worker, 8 threads) —
+  `Dockerfile.api`.
+- Data: the API serves the precomputed batch results
+  (`./graph/results/*.txt` mounted read-only) plus author/user names from
+  the dataset CSVs: the expensive graph work stays batch, the API serves
+  what the batch produced. This is the answer to the live/queue question:
+  real graph queries are jobs — the API enqueues (bounded Redis list,
+  `BRPOP`ed by 2 worker threads in the API container) and answers
+  `202 + Location: /query/<id>`; clients poll `GET /query/<id>` until
+  done; a full queue answers `503 + Retry-After` instead of accepting work
+  it cannot serve. The worker "latency" (`QUERY_LATENCY_MS`, 1500)
+  simulates the Spark round-trip; on real data the worker would submit to
+  the batch engine — Spark's own scheduler is the queue — and poll it.
+- Every job is timed: created_at/started_at/finished_at in the job hash;
+  the poll returns `queued_ms` (admission + queue wait), `compute_ms`
+  (worker, includes the simulated latency) and `total_ms`; the webapp
+  shows both the server breakdown and its own click → result wall time.
+- Queries: `reviews_of_author` (Q2 parameterized), `reviewers_of_author`
+  (Q1 per author), `reviewers_distribution` (Q1 histogram + stats),
+  `recommendations_for_user` (Q3 parameterized, from recommendations.txt);
+  `/authors` and `/users` pickers stay synchronous.
+- `web/index.html`: single file, vanilla JS (no frameworks, no CDN):
+  author → review count; author → global Q1 distribution bar chart on
+  canvas + that author's reviewers (two parallel jobs); user →
+  recommendation pairs; live queued/running/elapsed states and the timing
+  lines. Served by the same bottle app at `/`; port 127.0.0.1:8000.
+- `./api-test` (strike style): health, the four queries with poll + value
+  assertions, 404/422 codes, a 30-post burst proving backpressure (12 of
+  30 answered 503 + Retry-After: 2), and job state surviving
+  `docker compose restart ionize-api` (jobs live in Redis, so the queue
+  is shared state several API replicas could consume).
+- Compose: `redis` (redis:8-alpine, 128 MB cap) and `ionize-api` services;
+  data-init now also prepares `./graph` (mkdir results + chown 1000) so a
+  fresh clone does not get a root-owned results dir from the bind mount.
+
+## Interaction 8 - notebook: Q1.1 and cell timing
+
+> TO the notebook add Q1.1 to see all the authors that has 2 or more
+> reviews. Saying that this q1.1 is to satisty the curiosity of knowing
+> with authors. Also add timing to the notebook calls.
+
+Follow-up answer (to the "2 or more reviews or reviewers?" question):
+"the Q1 plots a chart of authors on the Y and distinct reviewers of an
+author on the X. There are many authors with 1 distinct review and few
+with 2. I want to see who are those two as a Q1.1 query on the notebook."
+Timing: "%%time per cell".
+
+Decisions:
+
+- Q1.1 = the `2` bar of the Q1 histogram, with names: filter
+  `pure_edges.groupByKey()` to authors with ≥ 2 distinct reviewers and
+  join `author.csv` (`distinct()` — the file repeats one row per book
+  record). Expected and obtained: `33280 · Dav Pilkey` (5766440, 6871301)
+  and `13531492 · L.J. Shen` (40887045, 61120478). Notebook-only
+  curiosity: the batch job outputs and the API stay unchanged.
+- `%%time` cell magic on every computation cell (Spark connect, edges,
+  Q1, Q1.1, Q2, Q3 pairs, recommendations); the executed notebook ships
+  with the wall times in its outputs (re-run with `jupyter nbconvert
+  --execute --inplace`).

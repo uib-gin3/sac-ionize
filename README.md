@@ -8,8 +8,10 @@ If you physically ionize ozone you can make it spark.
 An Apache Ozone cluster (scm, om, recon and 3 datanodes) that stores the
 goodreads dataset with replication factor 3, and an Apache Spark cluster
 (a master and 3 workers) that reads it from Ozone through the `ofs://` file
-system and, using `RDD` primitives, will compute the graph between authors
-and reviewers (next interactions).
+system and, using `RDD` primitives, computes the graph between authors and
+reviewers (`./run-graph`; results in the Results section). The queries of
+the assignment are served as jobs by a small REST API with a static webapp
+on top (`ionize-api`, port 8000).
 
 
 ## Assignment
@@ -40,7 +42,8 @@ containers.
     cd sac-ionize
 
 The first start pulls `apache/ozone:2.2.2` and `apache/spark:4.3.0` (~1.7
-GB of images) and builds the Spark image on top, adding the Ozone connector.
+GB of images) and builds the Spark image on top, adding the Ozone
+connector (plus a jupyter variant for the notebook service).
 
 
 ## Usage
@@ -49,13 +52,14 @@ GB of images) and builds the Spark image on top, adding the Ozone connector.
 
     docker compose up -d --build    # plain up -d after the first build
 
-11 services (the one-shot `data-init` exits 0 by design):
+14 services (the one-shot `data-init` exits 0 by design):
 
     docker compose ps
 
 Watch: SCM http://localhost:9876, OM http://localhost:9874, Recon
-http://localhost:9888 and Spark master http://localhost:8080 (workers at
-8081, 8082 and 8083).
+http://localhost:9888, Spark master http://localhost:8080 (workers at
+8081, 8082 and 8083), Jupyter http://localhost:8888 and the API + webapp
+http://localhost:8000 (both localhost only).
 
 The cluster becomes writable when SCM leaves safe mode: the 3 datanodes
 register and the first RATIS/THREE pipeline opens (~1 minute; `./load-dataset`
@@ -79,6 +83,93 @@ Or manually, to see the Ozone shell at work:
     docker compose exec om ozone sh bucket create goodreads/dataset
     docker compose exec om ozone fs -put /dataset/*.csv ofs://om/goodreads/dataset/
 
+Besides the 4 dataset CSVs it also loads `extra/reviews-extra.csv` (6
+synthetic reviews; why: see the Results, question 3) into the sibling bucket
+`ofs://om/goodreads/dataset-extra`, so the dataset bucket stays pristine.
+
+### The author–reviewer graph (the assignment)
+
+One command runs the whole pipeline:
+
+    ./run-graph
+
+It re-loads the dataset (idempotent), `spark-submit`s
+`graph/author_reviewer_graph.py` on the 3-executor cluster — pure `RDD`
+primitives, no DataFrames — and fetches the small outputs into
+`graph/results/`. The job builds the bipartite author–reviewer graph from
+`reviews.csv` (an edge `(author, user)` per review, `distinct()` for the
+graph, weights for the review counts) and saves, with replication 3:
+
+| key under `ofs://om/goodreads/graph/` | contents |
+|---|---|
+| `edges` | the graph: 114 distinct `(author, user)` edges with their review count |
+| `edges_extra` | the augmented graph (raw + synthetic, 120 edges), used for question 3 |
+| `adjacency` | adjacency list: author → its reviewers |
+| `reviewers_per_author` + `_distribution` | question 1 |
+| `reviews_per_author` + `_distribution` | question 2 |
+| `common_pairs_pure`, `common_pairs_augmented` | user pairs by number of common edges (raw and augmented) |
+| `recommendations` | question 3: pairs with ≥ 2 common edges and what to recommend each user |
+
+The answers and tables are in the Results section below. Extra
+`spark-submit` arguments are forwarded to the job: `./run-graph --k 3`
+recommends for pairs sharing 3+ common edges.
+
+### Notebook
+
+The same analysis, cell by cell, to play interactively:
+`docker compose up -d` brings `spark-notebook` (the Spark image plus
+jupyter and matplotlib) at http://localhost:8888 — bound to 127.0.0.1, no
+token (lab machine). Open `graph/author_reviewer_graph.ipynb`: the driver
+runs inside the notebook container, the executors on the 3 workers, and the
+kernel is a plain `pyspark` session on `spark://spark-master:7077`. It was
+executed headlessly with `jupyter nbconvert --execute` so it ships with its
+outputs. Files the notebook saves into `./graph` land root-owned (the
+service runs as root to be able to write the bind mount): `chown` if you
+care.
+
+### REST API + webapp
+
+The queries of the assignment, served as a web application would use them:
+`ionize-api` (bottle, `api/app.py`, port 8000) serves the static page and a
+JSON API over the *precomputed* RDD results. `./run-graph` once, and
+`http://localhost:8000` is the app: pick an author and see how many reviews
+it has, plot the reviewers-per-author distribution, pick a user and get its
+recommendations — with visible queued → running → done polling.
+
+The API answers queries as **jobs** (`202 Accepted` + `Location:
+/query/<id>`, poll `GET /query/<id>` until `done`), exactly the pattern a
+real deployment uses to not overload itself with one Spark job per click:
+
+    curl -s -X POST localhost:8000/query \
+        -H 'Content-Type: application/json' \
+        -d '{"query": "reviews_of_author", "param": "17168715"}'
+    # 202 {"job_id": "3db3123f21314", "status": "pending"}
+    curl -s localhost:8000/query/3db3123f21314
+    # {"status": "done", "result": {"reviews": 39, ...},
+    #  "timing": {"total_ms": 2341, "queued_ms": 812, "compute_ms": 1503}}
+
+| endpoint | what |
+|---|---|
+| `GET /health` | plain text: graph size, redis, queue depth, workers |
+| `GET /authors`, `GET /users` | the pickers (ids + names from the dataset CSVs) |
+| `POST /query` | enqueue a job: `reviews_of_author`, `reviewers_of_author`, `reviewers_distribution`, `recommendations_for_user` |
+| `GET /query/<id>` | poll: `pending` → `running` → `done` + result + timing |
+| `DELETE /query/<id>` | drop a job |
+
+Every job is timed (`queued_ms` in the bounded queue, `compute_ms` the
+worker, `total_ms`) so the page shows not just the result but what it cost.
+The queue (a Redis list, `BRPOP`ed by 2 worker threads) is bounded to 16:
+the burst test of the smoke script gets `503 + Retry-After` for the posts
+that arrive when it is full — backpressure instead of overload. The worker
+"latency" (`QUERY_LATENCY_MS`, 1500 by default) simulates the Spark
+round-trip; on real data the worker would submit the query to the batch
+engine — Spark's scheduler *is* the queue — and the API would poll it.
+
+Smoke test everything (health, the 4 queries, errors, burst, restart
+survival):
+
+    ./api-test
+
 ### Spark
 
     docker compose exec spark-master /opt/spark/bin/pyspark --master spark://spark-master:7077
@@ -93,6 +184,92 @@ too: `sc.textFile("/goodreads/dataset/reviews.csv")`.
     docker compose down                  # data survives in ./data
     docker compose up -d                 # back in under a minute, dataset intact
     docker compose down && rm -rf data   # full reset
+
+
+## Results
+
+The report. Numbers produced by `./run-graph` (1651 reviews parsed; every
+count below was also cross-checked offline). Files:
+`graph/results/*.txt`, saved in Ozone under `ofs://om/goodreads/graph/`.
+
+### The graph
+
+`reviews.csv` yields 114 distinct `(author, user)` edges over 112 authors
+and 107 users: 1651 reviews but only 114 edges, because this sample is
+author-centric — almost every user reviews several books of a single author
+(103 of the 107 users have exactly 1 author in their neighbourhood). The
+graph (edge list with weights, and the author → reviewers adjacency list)
+is saved in Ozone; the raw user→books `reviews.csv` keeps the multiplicity.
+
+### Q1 — distribution of reviewers per author
+
+Distinct users connected to each author, over the 112 authors:
+
+| distinct reviewers of an author | authors |
+|---|---|
+| 1 | 110 |
+| 2 | 2 |
+
+min 1, median 1, mean 1.02, max 2. Only author `33280` (reviewers
+`5766440`, `6871301`) and author `13531492` (reviewers `40887045`,
+`61120478`) have 2 reviewers; nobody has 3. The distribution is degenerate
+for the same reason the edge count is small: users stick to one author.
+
+### Q2 — how many reviews does an author have
+
+Reviews (edges with multiplicity) per author:
+
+| reviews | authors |
+|---|---|
+| 9 | 17 |
+| 11 | 26 |
+| 12 | 24 |
+| 19 | 19 |
+| 20 | 19 |
+| 22 | 1 |
+| 23 | 1 |
+| 24 | 3 |
+| 27 | 1 |
+| 39 | 1 |
+
+min 9, median 12, mean 14.74 (1651/112), max 39 (author `17168715`, with
+reviewer `97378525` alone contributing 11 of them). Every author receives
+reviews, none is orphaned.
+
+### Q3 — recommendation for a user with 2\* common edges with another
+
+The rule: two users have a *common edge* when both are connected to the
+same author (common neighbours in the bipartite graph). For a user U with 2
+or more common edges with user V, the graph itself gives the
+recommendation — **collaborative filtering on the graph**: recommend U the
+authors V is connected to and U is not (the symmetric difference of their
+neighbourhoods), and vice versa. Users who share 2+ common edges read the
+same authors; the rest of what each reads is the best signal for the other.
+
+On the raw dataset **no pair qualifies**: the maximum number of common
+edges between two users is 1 (2 pairs, `5766440 & 6871301` and
+`40887045 & 61120478`), and in both cases both users only know that one
+author, so even the symmetric difference is empty. The sample is too
+author-centric for the question to fire — so the data was altered the
+minimal way the question asks for: `extra/reviews-extra.csv` (generated by
+`extra/make-reviews-extra.py`, clearly synthetic: review ids
+`9000000000+`, fixed text) adds 6 reviews between existing users and
+existing authors (real `book_id`s from `book.csv`), creating pairs with
+exactly 2 common edges and non-empty symmetric differences. The augmented
+graph (120 edges) is saved next to the pure one (`edges_extra`), and the
+recommendations over it:
+
+| user A | user B | common edges | recommend to A | recommend to B |
+|---|---|---|---|---|
+| 108765121 | 5766440 | 2 | 33280 | 19790984 |
+| 108765121 | 6871301 | 2 | 33280 | 25864 |
+| 108765121 | 85788912 | 2 | 18117205 | 585 |
+| 5766440 | 6871301 | 2 | 19790984 | 25864 |
+
+E.g. `108765121` and `85788912` both read authors `25864` and `19790984`;
+`108765121` does not know `85788912`'s author `18117205` → recommend it
+(and `585` the other way). The threshold is a parameter: `./run-graph
+--k 3`.
 
 
 ## Design decisions
@@ -121,6 +298,30 @@ Datanodes register by hostname instead of container IP
 (`hdds.datanode.use.datanode.hostname=true`): ratis persists the peer
 addresses of its pipelines and docker churns IPs on every boot, which
 orphaned them (we hit exactly that; see Observations).
+
+The graph job (`graph/author_reviewer_graph.py`) is pure RDD primitives —
+`map`/`filter`/`distinct`/`groupByKey`/`reduceByKey`/`join`/`flatMap` — and
+parses the CSV with Python's `csv` reader inside `map` (the review text
+column has quoted commas). `saveAsTextFile` refuses existing directories,
+so the job deletes `ofs://om/goodreads/graph/` first and is re-runnable;
+outputs are `coalesce(1)` (tiny data) so each one is a single `part-00000`.
+
+The `spark-notebook` service reuses the same Spark image base plus jupyter
+and matplotlib, in its own `Dockerfile.notebook` so the master/workers do
+not carry them. It runs as root only because `./graph` is a bind mount
+owned by whoever cloned the repo; the port is localhost-only and tokenless.
+
+The API (`ionize-api`) reads the *batch* results the RDD job fetched into
+`./graph/results` (plus author/user names from the dataset CSVs): the
+expensive graph work stays batch, the API serves what the batch produced.
+Queries are jobs — a bounded Redis list consumed by worker threads
+(`BRPOP`), `202` + `Location` + polling, `503` + `Retry-After` when full —
+because that is how a real system answers graph queries without letting
+users queue Spark jobs per click. Job state lives in Redis, so it survives
+an API restart and several replicas could consume the same queue. The
+in-process answer (stdlib `queue.Queue` + threads) would work too, but
+moves out-of-process exactly when the API scales to multiple workers;
+Redis was chosen over it to make the queue real.
 
 Sized for a 16 GB laptop: `OZONE_HEAPSIZE` 1 GB per Ozone role, 512 MB
 Spark daemons, 512 MB driver/executors, and `mem_limit` = `memswap_limit`
@@ -154,6 +355,12 @@ One trap worth keeping: the ozone jar `ADD`ed into the Spark image lands
 root-owned with mode 600, and the JVM silently skips unreadable jars on a
 wildcard classpath — `RootedOzoneFileSystem` not found until `chmod 0644`.
 
+`./api-test` on the real run: the four queries answer in ~1.5 s each
+(1500 ms simulated latency + ~2 ms of real work; queue wait 1–3 ms), a
+30-post burst accepts 18 and refuses 12 with `503` + `Retry-After: 2`, and
+a finished job stays readable after `docker compose restart ionize-api`
+(job state lives in Redis, not in the API process).
+
 
 ## AI usage
 
@@ -165,3 +372,9 @@ The used prompts can be found in PROMPT.md
 - GLM-5.3-Flash (opencode): docker compose for the Ozone + Spark clusters,
   the Spark image with the Ozone connector, load-dataset and README
   (interactions 2-5 of PROMPT.md).
+- GLM-5.3-Flash (opencode): the RDD graph job, run-graph, the synthetic
+  extra reviews, the notebook and the Results section
+  (interaction 6 of PROMPT.md).
+- GLM-5.3-Flash (opencode): the REST API + webapp over the graph results
+  (ionize-api, the Redis job queue, api-test) and the notebook's Q1.1 +
+  cell timings (interactions 7-8 of PROMPT.md).

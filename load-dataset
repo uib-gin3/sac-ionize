@@ -3,11 +3,19 @@
 # The om container has the dataset mounted read-only at /dataset, so the load
 # runs inside it. Volume and bucket are created when missing (ozone fs
 # -mkdir -p is idempotent) and the keys are overwritten, so this can be re-run.
+#
+# Also loads extra/reviews-extra.csv (the synthetic reviews that make the
+# assignment's 2+-common-edges situation happen; see extra/) into the
+# sibling bucket <BUCKET-extra>, keeping the dataset bucket pristine.
 set -eu
 
 VOLUME=${1:-goodreads}
 BUCKET=${2:-dataset}
 URI="ofs://om/$VOLUME/$BUCKET"
+URI_EXTRA="ofs://om/$VOLUME/$BUCKET-extra"
 
 # The glob has to expand inside the container, where /dataset is mounted.
 docker compose exec -T om sh -c "ozone fs -mkdir -p '$URI' && ozone fs -put -f /dataset/*.csv '$URI/' && ozone fs -ls '$URI'"
+
+# The synthetic reviews go into a separate bucket, /extra is also read-only.
+docker compose exec -T om sh -c "ozone fs -mkdir -p '$URI_EXTRA' && ozone fs -put -f /extra/reviews-extra.csv '$URI_EXTRA/' && ozone fs -ls '$URI_EXTRA'"

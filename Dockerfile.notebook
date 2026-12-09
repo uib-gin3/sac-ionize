@@ -1,0 +1,25 @@
+# The notebook service image: exactly the Spark image of this repo (ozone
+# connector + configs) plus jupyter. Kept separate from the master/worker
+# Dockerfile so the three spark containers do not carry jupyter.
+# https://jupyter.org/
+FROM apache/spark:4.3.0
+
+USER root
+
+ADD https://repo1.maven.org/maven2/org/apache/ozone/ozone-filesystem-hadoop3/2.2.2/ozone-filesystem-hadoop3-2.2.2.jar /opt/spark/jars/
+
+# ADD downloads land root-owned with 600: unreadable by the spark user, and
+# the JVM silently skips unreadable jars on a wildcard classpath.
+RUN chmod 0644 /opt/spark/jars/ozone-filesystem-hadoop3-2.2.2.jar
+
+COPY spark-conf/core-site.xml spark-conf/spark-defaults.conf /opt/spark/conf/
+
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends python3-pip \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip3 install --no-cache-dir jupyter matplotlib \
+    && jupyter notebook --version
+
+USER spark
+
+EXPOSE 8888

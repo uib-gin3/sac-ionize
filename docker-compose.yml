@@ -1,17 +1,8 @@
 # Ionize: an Apache Ozone cluster (scm, om, recon and 3 datanodes) and an
 # Apache Spark cluster (a master and 3 workers) able to read the Ozone data
-# through ofs://. The dataset directory is mounted read-only where it gets
-# loaded from (om) and where the RDD work happens (the spark containers).
-#
-# Sized for a laptop: Ozone heaps and Spark memory are tuned down and every
-# container has a hard memory cap (mem_limit = memswap_limit, so a hungry
-# container is OOM-killed instead of eating the host).
-#
-# The cluster data lives in ./data, relative to this file, so the whole repo
-# is portable: clone it anywhere and the data follows (and can be seen with
-# plain ls). data-init runs first and leaves ./data owned by uid 1000, the
-# hadoop user inside the Ozone containers, whoever clones it.
+# through ofs://.
 
+# Some definitions to avoid repeating those blocks on each container
 x-ozone-config: &ozone-config
   OZONE-SITE.XML_hdds.datanode.dir: /data/hdds
   OZONE-SITE.XML_ozone.metadata.dirs: /data/metadata
@@ -55,9 +46,13 @@ services:
   data-init:
     image: apache/ozone:2.2.2
     user: "0:0"
-    entrypoint: ["sh", "-c", "mkdir -p /data/scm /data/om /data/recon /data/dn1 /data/dn2 /data/dn3 && chown -R 1000:1000 /data && echo 'data ready'"]
+    entrypoint: ["sh", "-c", "mkdir -p /data/scm /data/om /data/recon /data/dn1 /data/dn2 /data/dn3 /graph/results && chown -R 1000:1000 /data /graph && echo 'data ready'"]
     volumes:
       - ./data:/data
+      # ./graph holds the job's script, notebook and fetched results: keep
+      # the tree owned by uid 1000 (like ./data) so ./run-graph can write
+      # the results and the notebook service does not leave root files
+      - ./graph:/graph
 
   scm:
     <<: *ozone
@@ -91,6 +86,7 @@ services:
     volumes:
       - ./data/om:/data/metadata
       - ./dataset:/dataset:ro
+      - ./extra:/extra:ro
 
   recon:
     <<: *ozone
@@ -147,6 +143,10 @@ services:
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.master.Master"]
     mem_limit: 768m
     memswap_limit: 768m
+    volumes:
+      - ./dataset:/dataset:ro
+      - ./extra:/extra:ro
+      - ./graph:/graph:ro
     ports:
       - "7077:7077"   # spark master rpc
       - "8080:8080"   # web ui
@@ -174,3 +174,65 @@ services:
     command: ["/opt/spark/bin/spark-class", "org.apache.spark.deploy.worker.Worker", "spark://spark-master:7077"]
     ports:
       - "8083:8081"   # web ui
+
+  # Interactive playground: the same Spark image plus jupyter, driving the
+  # cluster in client mode (the driver runs here, executors on the workers).
+  # Notebook dir is the repo's ./graph, so saved notebooks live in the repo.
+  # Bound to 127.0.0.1 only: it is a tokenless local lab service.
+  spark-notebook:
+    build:
+      context: .
+      dockerfile: Dockerfile.notebook
+    # root: the bind-mounted ./graph belongs to whoever cloned the repo, and
+    # the notebook server must be able to save notebooks into it. The port is
+    # bound to 127.0.0.1 only, so this stays a local lab service.
+    user: "0:0"
+    hostname: spark-notebook
+    mem_limit: 768m
+    memswap_limit: 768m
+    depends_on: [spark-master]
+    environment:
+      SPARK_DAEMON_MEMORY: 512m
+      # the spark user of the image has home /nonexistent: jupyter needs a
+      # writable HOME for its runtime dir
+      HOME: /tmp
+      # the jupyter kernel is a plain python3 process: pyspark comes from
+      # the image's zip libs (the entrypoint scripts normally set this)
+      PYTHONPATH: "/opt/spark/python/lib/pyspark.zip:/opt/spark/python/lib/py4j-0.10.9.9-src.zip"
+      PYSPARK_PYTHON: python3
+    command: ["jupyter", "notebook", "--ip=0.0.0.0", "--port=8888", "--no-browser",
+              "--allow-root",
+              "--ServerApp.token=", "--ServerApp.password=", "--ServerApp.root_dir=/graph"]
+    ports:
+      - "127.0.0.1:8888:8888"   # jupyter web ui, localhost only
+    volumes:
+      - ./graph:/graph
+
+  # The REST API + webapp over the precomputed RDD graph results. Queries
+  # are jobs: the API answers 202 + Location and the client polls until
+  # done; the bounded Redis queue gives backpressure (503 + Retry-After)
+  # when too many jobs arrive. Static page served by the same bottle app.
+  redis:
+    image: redis:8-alpine
+    mem_limit: 128m
+    memswap_limit: 128m
+
+  ionize-api:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    hostname: ionize-api
+    mem_limit: 256m
+    memswap_limit: 256m
+    depends_on: [redis]
+    environment:
+      REDIS_HOST: redis
+      QUERY_LATENCY_MS: "1500"   # simulated Spark round-trip per query
+      JOB_WORKERS: "2"
+      QUEUE_MAX: "16"
+    ports:
+      - "127.0.0.1:8000:8000"   # API + webapp, localhost only
+    volumes:
+      - ./graph/results:/results:ro
+      - ./dataset:/dataset:ro
+      - ./web:/web:ro
