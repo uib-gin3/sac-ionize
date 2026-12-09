@@ -296,3 +296,189 @@ Decisions:
   Q1, Q1.1, Q2, Q3 pairs, recommendations); the executed notebook ships
   with the wall times in its outputs (re-run with `jupyter nbconvert
   --execute --inplace`).
+
+## Interaction 9 - dynamic charts and query-driven pickers
+
+> The chart of the webapp Reviewers distribution is always the same just.
+> There is any other chart that can be drawn realted to the author that is
+> differnt from each one?. Also make a query before like show the authros
+> with more than two reviews so the user can select then on the list the
+> author and that is true. Do a similar thing before recomendations for a
+> user do a query before sayint list users that have more than 2 common
+> edges so then the user can find them on the list an do the recoomend.
+
+Follow-up answers (to the chart choice and the pre-query metric):
+"Ratings distribution" (per-author 0-5-star histogram vs the graph-wide
+reference, needs new RDD outputs) and "Reviews over N" (literal reading,
+adjustable threshold).
+
+Decisions:
+
+- Ground truth first: per-author rating histograms genuinely differ
+  (author 33280 is bimodal 12x1-star + 12x5-star, author 17168715 is
+  39x5-star); all reviews are 2020 (a timeline would be one bar);
+  "reviews > 2" qualifies all 112 authors (min 9) and ">= 2 reviewers"
+  gives exactly the 2 authors of Q1.1.
+- The RDD job gained two pure-dataset outputs (the synthetic extra
+  reviews must not pollute the ratings): `ratings_per_author/`
+  (author,rating,count) and `ratings_distribution/` (rating,count
+  graph-wide); run-graph fetches them; verified against the offline
+  computation (sum 1651).
+- Three new API queries: `ratings_of_author` (the author's 0-5 histogram
+  plus the graph-wide reference and its reviewer list — one job feeds the
+  chart), `authors_with_reviews_over` (param n, default 2, strict >),
+  `users_with_common_edges` (param k, default 2, >= semantics matching
+  the assignment's "2*"; k=3 honestly answers an empty list). Param
+  validation now normalizes at enqueue (entities 404 when unknown,
+  thresholds 422 when not integers) and the job stores the normalized
+  value — the worker computes with an int, not the raw string.
+- The webapp pickers are query results now: a threshold input + "Find
+  authors"/"Find users" button runs the picker query as a job and the
+  result populates the select with counts visible ("Dav Pilkey — 24
+  reviews", "user — 3 pairs, up to 2 common edges"), so every option is a
+  verified answer; both pickers auto-run once on page load. Empty lists
+  disable the action buttons and explain themselves.
+- The static Q1 chart left the webapp: widget 2 draws the per-author
+  ratings histogram next to the graph-wide reference (bars scaled as
+  shares of each series' total, raw counts labeled) — different for every
+  author.
+- Bugs caught by api-test: the burst harness initially expected the queue
+  to be already full (it rewrites the flow: count accepted/refused over 30
+  rapid posts), and the job hash stored the raw param string, so
+  `reviews > "30"` died with int-vs-str (the normalization fix).
+
+## Interaction 10 - UIB corporate styling
+
+> On the webpage use a similar CSS to https://portal.bsai.uib.cat/ that
+> are the corporate colors of the University www.uib.cat
+
+Decisions:
+
+- The tokens come straight from the BSAI portal stylesheet (attributed in
+  a comment): institutional blue Pantone 300C #0065bd (dark #004e93),
+  light fills #e7edf7 / border #c0d3fd / hover #d8e3f5, "UIB sans"
+  (Arial fallback), plus the portal's dark-theme neutral swaps and its
+  lighten-blue variant.
+- The chrome mirrors the portal: skip-link, info banner (the /health line
+  lives there), white header with the 3px blue rule, light nav strip with
+  the job-pattern note, h1 in blue with 3px underline, the three widgets
+  as cards (4px blue top border, surface fill), blue bold buttons,
+  themed inputs/selects with blue focus outlines, site footer crediting
+  the university, and the dark/light toggle (prefers-color-scheme +
+  localStorage, aria-pressed) — no logo image hotlinked, text-only brand.
+- The canvas charts read the CSS variables (getComputedStyle) so the
+  author bars draw in institutional blue and the graph reference in the
+  light border blue, redrawing on theme change — corporate in both
+  themes. Still a single file, no frameworks, no CDN, no external fonts.
+
+## Interaction 11 - white only, drop the dark theme
+
+> on the webapp simplify the UI make it just white without the dark theme.
+
+Decisions:
+
+- The `[data-theme="dark"]` token block, the toggle button, its CSS and
+  all the toggle JS (localStorage, prefers-color-scheme, chart redraw on
+  toggle) are gone; `color-scheme: light` stays so UA form widgets stay
+  light.
+- Surfaces go plain white (cards, inputs, banner, nav strip, footer) —
+  the blue corporate accents stay: 3px header rule, 4px card top borders,
+  blue headings and buttons, and the chart keeps author bars in
+  `--uib-blue` with the graph reference in `--uib-border`. The README
+  wording was updated (light only, no dark mode, no toggle).
+
+## Interaction 12 - nothing executes on page load
+
+> When I load the page "the How many reviews does an author have? " si
+> executed. I want just to execute it it the user clics the button.
+
+Decisions:
+
+- The auto-run block (`findAuthors(); findUsers();` — interaction 9's
+  "pickers auto-run once on page load", superseded) is gone: page load
+  performs zero query jobs, only the /health text fetch.
+- The picker status lines start with a static muted hint ("the options
+  below are the answer to the query above — run it to fill the list");
+  selects empty, action buttons disabled until their Find button runs.
+  Every query now waits strictly for its button click.
+
+## Interaction 13 - buttons usable more than once
+
+> I just can click the buttons once. I want to be able to change the
+> values or lists and do the query again
+
+Decisions:
+
+- Root cause: `ask()` locked both buttons of the card for every click,
+  but the done path never re-enabled them — only the two find callbacks
+  managed button state, so one click froze the card forever.
+- Fix: in the done path the locked buttons are re-armed BEFORE the render
+  callback runs, because the result callbacks (review count, ratings,
+  recommendations) leave buttons usable, while the find callbacks
+  re-disable the action buttons themselves when their list came back
+  empty — same visible behavior, now repeatable: change N/K or the
+  selection and query again.
+- Also reset the polling stage label at the start of each job, so a
+  second run does not show a stale "running…" while still queued.
+
+## Interaction 14 - widget 1 relabeled around reviewers
+
+> in the first question Instead of Ask the graph, name it count reviewers
+> and also highlight with bold the number of distinct reviewers instead of
+> the number of reviews.
+
+Decisions:
+
+- The widget 1 action button now reads "Count reviewers" and the result
+  leads with the big bold distinct-reviewers count ("2 distinct
+  reviewers for Dav Pilkey (24 reviews)") — the reviews count moved into
+  parentheses. No API change: `reviews_of_author` already returns both
+  numbers. The section heading keeps the assignment's Q2 wording.
+
+## Interaction 15 - names in the recommendations
+
+> When recoomending authors it says recommend author 19790984. Add also
+> the name of the auhor not just the id
+
+Follow-up answer: names for both sides (the other user of the pair too).
+
+Decisions:
+
+- The recommendations stay ID-only on disk (recommendations.txt); the API
+  decorates them: `q_recommendations_for_user` now returns `other_user`
+  and each `recommended_authors` entry as `{id, name}` from
+  `GRAPH.user_names`/`GRAPH.author_names` (loaded from the dataset CSVs).
+  The webapp renders "with Georgette (5766440) (2 common edges) →
+  recommend author Dav Pilkey (33280)" with `name || id` fallbacks.
+- api-test gained two name assertions; the first one I wrote expected the
+  requesting user's name where the *other* user's name shows up
+  (pair[0] pairs Greg Hernandez with Georgette) — fixed the expectation,
+  the API was right.
+
+## Interaction 16 - the header pun
+
+> The title is Ionize the author–reviewer graph · Spark + Ozone. Keep
+> Ionize but the "subtitle" must be "ozone so you can make it spark." That
+> way it reads: "Izone ozone so you can make it spark"
+
+Decisions:
+
+- The header subtitle became "ozone so you can make it spark." (the
+  repo's opening line, pun kept); "Ionize" stays as the brand name and
+  the browser-tab title is unchanged.
+
+## Interaction 17 - fewer chrome: no health banner, no footer
+
+> Remove the top line: "healthy, graph: 114 edges over 112 authors and
+> 107 users, redis: ok, queue: 0/16, workers: 2, latency: 1.5s/query"
+> Remove alos the footer "Styled after the BSAI portal — corporate
+> identity of the University of the Balearic Islands. Data: goodreads
+> sample, graph built with RDD primitives on Apache Spark + Ozone. "
+
+Decisions:
+
+- The webapp loses its chrome pieces: the `/health` banner (and its 5 s
+  poll — page load now performs zero requests) and the footer block.
+  The `/health` endpoint itself stays, `api-test` still exercises it.
+- Header, nav note, skip-link, cards and the white-only corporate
+  styling are unchanged.

@@ -13,7 +13,8 @@ set -eu
 RESULTS="graph/results"
 OUTPUTS="edges edges_extra adjacency reviewers_per_author \
 reviewers_per_author_distribution reviews_per_author \
-reviews_per_author_distribution common_pairs_pure \
+reviews_per_author_distribution ratings_per_author \
+ratings_distribution common_pairs_pure \
 common_pairs_augmented recommendations"
 
 echo "== loading dataset into Ozone =="

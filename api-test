@@ -41,6 +41,10 @@ run_query() { # query param field expected
     q=$1; p=$2; field=$3; expected=$4
     case $field in
         pairs_len) expr="len(d['result']['pairs'])" ;;
+        other_user_name) expr="d['result']['pairs'][0]['other_user']['name']" ;;
+        rec_author_name) expr="d['result']['pairs'][0]['recommended_authors'][0]['name']" ;;
+        authors_len) expr="len(d['result']['authors'])" ;;
+        users_len) expr="len(d['result']['users'])" ;;
         timing)    expr="d['timing']['total_ms']" ;;
         *)         expr="d['result']['$field']" ;;
     esac
@@ -71,6 +75,14 @@ run_query reviews_of_author 17168715 reviews 39
 run_query reviewers_of_author 33280 distinct_reviewers 2
 run_query reviewers_distribution "" n_entities 112
 run_query recommendations_for_user 108765121 pairs_len 3
+run_query recommendations_for_user 108765121 other_user_name "Georgette"
+run_query recommendations_for_user 108765121 rec_author_name "Dav Pilkey"
+
+echo "== the picker queries (query-driven lists) + ratings chart =="
+run_query ratings_of_author 33280 total_reviews 24
+run_query authors_with_reviews_over 30 authors_len 1
+run_query users_with_common_edges 2 users_len 4
+run_query users_with_common_edges 3 users_len 0
 
 echo "== errors =="
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \

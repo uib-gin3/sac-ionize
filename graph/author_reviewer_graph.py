@@ -52,6 +52,14 @@ def parse_review(line):
     return (row[3], row[1])  # (author_id, user_id)
 
 
+def parse_rating(line):
+    """One CSV line -> (author_id, rating) for the rating distributions."""
+    row = next(csv.reader([line]))
+    if len(row) != FIELDS_PER_REVIEW or row[0] == "review_id":
+        return None
+    return (row[3], int(row[5]))  # (author_id, review_rating 0..5)
+
+
 def author_combinations(kv):
     """(author, users) -> [((user_a, user_b), author), ...] for every pair
     of reviewers of the same author: one common edge per pair."""
@@ -184,6 +192,22 @@ def main():
          f"{out}/reviews_per_author")
     hist2 = distribution_summary(reviews_per_author.values())
     save(sc.parallelize(hist2), f"{out}/reviews_per_author_distribution")
+
+    # ---- ratings: per author and graph-wide (the webapp charts) -----------
+    # Pure dataset only: the synthetic extra reviews must not pollute them.
+    ratings = (sc.textFile(DATASET_URI)
+               .map(parse_rating)
+               .filter(lambda r: r is not None))
+    ratings_per_author = (ratings
+                          .map(lambda ar: (ar, 1))
+                          .reduceByKey(lambda a, b: a + b))
+    save(ratings_per_author.map(
+            lambda kv: f"{kv[0][0]},{kv[0][1]},{kv[1]}"),
+         f"{out}/ratings_per_author")
+    ratings_graph = ratings.map(lambda ar: (ar[1], 1)) \
+                           .reduceByKey(lambda a, b: a + b)
+    save(ratings_graph.map(lambda kv: f"{kv[0]},{kv[1]}"),
+         f"{out}/ratings_distribution")
 
     # ---- Q3: recommendation for users with >= k common edges -------------
     # Pure dataset: pairs with common edges (>= 1 for context). The report

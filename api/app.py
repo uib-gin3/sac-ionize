@@ -61,6 +61,8 @@ class Graph:
         self.author_names = {}     # author -> name
         self.user_names = {}       # user -> display name
         self.stats = {}            # 'reviewers' / 'reviews' -> stats + histogram
+        self.ratings = {}          # author -> {rating: count}
+        self.ratings_graph = []    # [{rating, count}] graph-wide reference
         self.common_pairs = []     # [(u1, u2, k)] augmented
         self.recommendations = []  # dicts from recommendations.txt
         self.load()
@@ -114,6 +116,16 @@ class Graph:
                         except ValueError:
                             stats[k] = v
             self.stats[name] = {"stats": stats, "histogram": histogram}
+        with open(f"{RESULTS_DIR}/ratings_per_author.txt") as f:
+            for line in f:
+                author, rating, count = line.strip().split(",")
+                self.ratings.setdefault(author, {})[int(rating)] = int(count)
+        rows = []
+        with open(f"{RESULTS_DIR}/ratings_distribution.txt") as f:
+            for line in f:
+                rating, count = line.strip().split(",")
+                rows.append({"rating": int(rating), "count": int(count)})
+        self.ratings_graph = sorted(rows, key=lambda r: r["rating"])
         with open(f"{RESULTS_DIR}/common_pairs_augmented.txt") as f:
             for line in f:
                 u1, u2, k = line.strip().split(",")
@@ -175,19 +187,28 @@ def q_reviewers_distribution(_param=None):
     return {"of": "distinct reviewers per author", **stats}
 
 
+def _named(entity_id, universe):
+    return {"id": entity_id, "name": universe.get(entity_id, "")}
+
+
 def q_recommendations_for_user(user_id):
     """Q3, parameterized: the qualifying pairs of this user and what the
-    graph recommends it (the other user's authors it does not know)."""
+    graph recommends it (the other user's authors it does not know), with
+    the display names of the other users and of the recommended authors."""
     pairs = []
     for rec in GRAPH.recommendations:
         if rec["user_a"] == user_id:
-            pairs.append({"other_user": rec["user_b"],
-                          "common_edges": rec["common_edges"],
-                          "recommended_authors": rec["recommended_to_a"]})
+            other, recommended = rec["user_b"], rec["recommended_to_a"]
         elif rec["user_b"] == user_id:
-            pairs.append({"other_user": rec["user_a"],
-                          "common_edges": rec["common_edges"],
-                          "recommended_authors": rec["recommended_to_b"]})
+            other, recommended = rec["user_a"], rec["recommended_to_b"]
+        else:
+            continue
+        pairs.append({
+            "other_user": _named(other, GRAPH.user_names),
+            "common_edges": rec["common_edges"],
+            "recommended_authors": [_named(a, GRAPH.author_names)
+                                    for a in recommended],
+        })
     return {"user_id": user_id,
             "name": GRAPH.user_names.get(user_id, ""),
             "pairs": pairs,
@@ -195,18 +216,104 @@ def q_recommendations_for_user(user_id):
             "no pair shares >= 2 common edges with this user"}
 
 
+def q_ratings_of_author(author_id):
+    """The selected author's review-rating histogram (0..5 stars) next to
+    the graph-wide one: this is what makes the webapp chart different for
+    every author (Dav Pilkey is 12x1-star + 12x5-star, most authors are
+    5-star walls). Also carries the reviewer list."""
+    counts = GRAPH.ratings.get(author_id, {})
+    rows = [{"rating": r, "count": counts.get(r, 0)} for r in range(6)]
+    total = sum(r["count"] for r in rows)
+    average = (round(sum(r["rating"] * r["count"] for r in rows) / total, 2)
+               if total else 0)
+    users = GRAPH.adjacency.get(author_id, [])
+    return {"author_id": author_id,
+            "name": GRAPH.author_names.get(author_id, ""),
+            "total_reviews": total,
+            "average_rating": average,
+            "ratings": rows,
+            "graph": GRAPH.ratings_graph,
+            "distinct_reviewers": len(users),
+            "reviewers": [{"id": u, "name": GRAPH.user_names.get(u, "")}
+                          for u in users]}
+
+
+def q_authors_over_reviews(n):
+    """The query-driven picker: authors with more than n reviews, with
+    their counts, so the webapp list is a verified query result."""
+    rows = [{"id": a, "name": GRAPH.author_names.get(a, ""), "reviews": c}
+            for a, c in GRAPH.reviews_per_author.items() if c > n]
+    rows.sort(key=lambda r: (-r["reviews"], r["name"]))
+    return {"more_than": n, "authors": rows,
+            "note": "" if rows else f"no author has more than {n} reviews"}
+
+
+def q_users_with_common_edges(k):
+    """The query-driven picker for recommendations: users that appear in
+    at least one pair sharing k or more common edges (2* of the
+    assignment), with how many qualifying pairs each one has."""
+    agg = {}
+    for u1, u2, common in GRAPH.common_pairs:
+        if common >= k:
+            for u in (u1, u2):
+                d = agg.setdefault(u, {"qualifying_pairs": 0,
+                                       "max_common_edges": 0})
+                d["qualifying_pairs"] += 1
+                d["max_common_edges"] = max(d["max_common_edges"], common)
+    users = [{"id": u, "name": GRAPH.user_names.get(u, ""), **d}
+             for u, d in agg.items()]
+    users.sort(key=lambda r: (-r["qualifying_pairs"], r["id"]))
+    return {"at_least": k, "users": users,
+            "note": "" if users else
+            f"no pair shares {k} or more common edges on this data"}
+
+
 QUERIES = {
     "reviews_of_author": q_reviews_of_author,
     "reviewers_of_author": q_reviewers_of_author,
     "reviewers_distribution": q_reviewers_distribution,
     "recommendations_for_user": q_recommendations_for_user,
+    "ratings_of_author": q_ratings_of_author,
+    "authors_with_reviews_over": q_authors_over_reviews,
+    "users_with_common_edges": q_users_with_common_edges,
 }
 
-# which single entity id each query needs, and where it must exist
-PARAM_OF = {"reviews_of_author": ("author_id", GRAPH.reviews_per_author),
-            "reviewers_of_author": ("author_id", GRAPH.adjacency),
-            "reviewers_distribution": (None, None),
-            "recommendations_for_user": ("user_id", GRAPH.user_names)}
+
+def _entity(param, universe, kind):
+    if not param:
+        return None, (422, f"query needs {kind}")
+    if param not in universe:
+        return None, (404, f"unknown {kind} {param!r}")
+    return param, None
+
+
+def _threshold(param, default, minimum, name):
+    if param is None or param == "":
+        return default, None
+    try:
+        value = int(param)
+    except (TypeError, ValueError):
+        return None, (422, f"{name} must be an integer, got {param!r}")
+    if value < minimum:
+        return None, (422, f"{name} must be >= {minimum}")
+    return value, None
+
+
+def validate_param(query, param):
+    """-> (normalized_param, (status, message) or None). Entity ids must
+    exist (404), thresholds must be integers (422) and default sensibly.
+    The normalized value is what the job stores and computes with."""
+    if query in ("reviews_of_author", "reviewers_of_author"):
+        return _entity(param, GRAPH.reviews_per_author, "author_id")
+    if query == "ratings_of_author":
+        return _entity(param, GRAPH.ratings, "author_id")
+    if query == "recommendations_for_user":
+        return _entity(param, GRAPH.user_names, "user_id")
+    if query == "authors_with_reviews_over":
+        return _threshold(param, 2, 0, "n")
+    if query == "users_with_common_edges":
+        return _threshold(param, 2, 1, "k")
+    return None, None  # reviewers_distribution takes no param
 
 
 ######################### the job machinery ##################################
@@ -371,15 +478,9 @@ def enqueue():
         return json_response(
             {"error": f"unknown query {query!r}", "queries": known}, 422)
 
-    param_name, universe = PARAM_OF[query]
-    param = body.get("param")
-    if param_name:
-        if not param:
-            return json_response(
-                {"error": f"query {query} needs {param_name}"}, 422)
-        if param not in universe:
-            return json_response(
-                {"error": f"unknown {param_name} {param!r}"}, 404)
+    param, error = validate_param(query, body.get("param"))
+    if error:
+        return json_response({"error": error[1]}, error[0])
 
     try:
         queue_len = mem.llen(QUEUE_KEY)
@@ -397,7 +498,7 @@ def enqueue():
     pipe.lpush(QUEUE_KEY, job_id)
     pipe.hset(job_key(job_id), mapping={
         "status": "pending", "query": query,
-        "param": json.dumps(body.get("param")), "created_at": now})
+        "param": json.dumps(param), "created_at": now})
     pipe.expire(job_key(job_id), JOB_TTL)
     pipe.execute()
 

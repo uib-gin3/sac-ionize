@@ -5,74 +5,171 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Ionize — the author–reviewer graph</title>
 <style>
-  :root { --ink: #1d2530; --mut: #6b7684; --acc: #b4552d; --bg: #f6f4ef; --card: #fffdf8; }
-  * { box-sizing: border-box; }
-  body { margin: 0; padding: 2rem; font: 15px/1.5 system-ui, sans-serif;
-         color: var(--ink); background: var(--bg); max-width: 880px; margin-inline: auto; }
-  h1 { font-size: 1.5rem; margin: 0 0 .2rem; }
-  h2 { font-size: 1.05rem; margin: 0 0 .8rem; }
-  p.sub { color: var(--mut); margin-top: 0; }
-  section { background: var(--card); border: 1px solid #e5e0d5; border-radius: 10px;
-            padding: 1.1rem 1.3rem; margin: 1.2rem 0; }
-  .row { display: flex; gap: .6rem; align-items: center; flex-wrap: wrap; }
-  select { flex: 1; min-width: 240px; padding: .45rem .6rem; border: 1px solid #d8d2c4;
-           border-radius: 6px; background: #fff; font: inherit; }
-  button { padding: .45rem 1rem; border: 0; border-radius: 6px; background: var(--acc);
-           color: #fff; font: inherit; cursor: pointer; }
-  button:hover { filter: brightness(1.1); }
-  button:disabled { background: #b9b2a4; cursor: wait; }
-  .result { margin-top: .8rem; white-space: pre-wrap; }
-  .result .big { font-size: 1.6rem; font-weight: 600; }
-  .pending { color: var(--mut); }
-  .timing { color: var(--mut); font-size: .85rem; margin-top: .35rem; }
-  .err { color: #a3231f; }
-  #health { font-size: .85rem; color: var(--mut); border: 1px dashed #d8d2c4;
-            border-radius: 6px; padding: .4rem .7rem; display: inline-block; }
-  canvas { margin-top: .8rem; max-width: 100%; }
-  ul { margin: .4rem 0 0; padding-left: 1.1rem; }
-  .pair { padding: .3rem 0; border-bottom: 1px dashed #eee7da; }
-  .pair:last-child { border-bottom: 0; }
-  code { background: #efece4; padding: 0 .3rem; border-radius: 4px; }
+/* Corporate identity of the Universitat de les Illes Balears (MiUIB),
+ * as used by the BSAI portal (portal.bsai.uib.cat): institutional blue
+ * Pantone 300C (#0065BD), border #C0D3FD, typography "UIB sans"
+ * (fallback Arial). Light only: white surfaces, blue stays the accent. */
+:root {
+  color-scheme: light;
+  --uib-blue: #0065bd;
+  --uib-blue-dark: #004e93;
+  --uib-fill: #ffffff;
+  --uib-border: #c0d3fd;
+  --bg: #ffffff;
+  --surface: #ffffff;
+  --text: #1a1a1a;
+  --text-muted: #555;
+  --error: #b00020;
+  --error-fill: #fdecec;
+  --warning: #6f5800;
+  --warning-fill: #fdf6e3;
+  --success: #1c6b3c;
+  --on-blue: #ffffff;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+       font-family: "UIB sans", Arial, Helvetica, sans-serif;
+       color: var(--text); background: var(--bg); line-height: 1.55; }
+.container { width: min(60rem, 100% - 2rem); margin-inline: auto; }
+
+/* Chrome: header and nav — white, like the header of the portal (its
+ * emblem must go on white); blue stays the accent */
+.site-header { background: #fff; border-bottom: 3px solid #0065bd;
+               color: #1a1a1a; color-scheme: light; }
+.header-top { display: flex; align-items: center;
+              flex-wrap: wrap; gap: 0.5rem; padding-block: 0.75rem; }
+.brand { display: flex; align-items: baseline; gap: 0.6rem; }
+.brand-name { color: #0065bd; font-size: 1.45rem; font-weight: bold;
+              text-decoration: none; }
+.brand-sub { color: #555; font-size: 0.9rem; }
+
+.nav-bar { background: #ffffff; border-top: 1px solid #c0d3fd; }
+.nav-bar-inner { padding-block: 0.55rem; font-size: 0.9rem; color: #0065bd; }
+
+main { flex: 1; padding-block: 1.5rem 3rem; }
+h1 { color: var(--uib-blue); border-bottom: 3px solid var(--uib-border);
+     padding-bottom: 0.3rem; font-size: 1.4rem; }
+.section-intro { color: var(--text-muted); }
+code { background: var(--uib-fill); padding: 0 .3rem; border-radius: 4px; }
+
+/* Cards: 1px border, 4px institutional top border, surface fill */
+.card { border: 1px solid var(--uib-border); border-top: 4px solid #0065bd;
+        background: var(--surface); padding: 1rem 1.25rem; margin-top: 1.25rem; }
+.card h2 { color: var(--uib-blue); font-size: 1.05rem; margin: 0 0 0.8rem; }
+.card h2 small { color: var(--text-muted); font-weight: normal; font-size: 0.85rem; }
+
+.row { display: flex; gap: 0.6rem; align-items: center; flex-wrap: wrap; }
+.picker-row { display: flex; gap: 0.5rem; align-items: center; flex-wrap: wrap;
+              margin-bottom: 0.6rem; }
+.picker-row label { color: var(--text-muted); font-size: 0.9rem; }
+.n-input { width: 4.5rem; }
+
+select, input[type="number"] { padding: 0.45rem 0.6rem; font: inherit;
+    border: 1px solid var(--uib-border); background: var(--uib-fill);
+    color: var(--text); border-radius: 0; }
+select { flex: 1; min-width: 240px; }
+input:focus, select:focus { outline: 2px solid var(--uib-blue); outline-offset: 1px; }
+
+.btn { display: inline-block; background: var(--uib-blue); color: var(--on-blue);
+       border: none; padding: 0.5rem 1.1rem; font: inherit; font-weight: bold;
+       cursor: pointer; }
+.btn:hover { background: var(--uib-blue-hover, var(--uib-blue-dark)); }
+.btn:disabled { background: var(--uib-border); color: var(--text-muted);
+                cursor: wait; }
+.btn-small { padding: 0.3rem 0.7rem; font-size: 0.85rem; }
+
+.result { margin-top: 0.8rem; white-space: pre-wrap; }
+.result .big { font-size: 1.6rem; font-weight: 600; }
+.pending { color: var(--warning); }
+.timing { color: var(--text-muted); font-size: 0.85rem; margin-top: 0.35rem; }
+.err { color: var(--error); background: var(--error-fill);
+       border-left: 4px solid var(--error); padding: 0.5rem 0.8rem; }
+.helptext { display: block; font-size: 0.82rem; color: var(--text-muted); }
+canvas { margin-top: 0.8rem; max-width: 100%; background: transparent; }
+ul { margin: 0.4rem 0 0; padding-left: 1.1rem; }
+.pair { padding: 0.3rem 0; border-bottom: 1px dashed var(--uib-border); }
+.pair:last-child { border-bottom: 0; }
+b { font-weight: bold; }
+
+.skip-link { position: absolute; top: 0.5rem; left: 0.5rem; z-index: 100;
+             padding: 0.5rem 1rem; background: var(--uib-blue); color: var(--on-blue);
+             font-weight: bold; text-decoration: none; transform: translateY(-200%); }
+.skip-link:focus { transform: translateY(0); outline: 2px solid var(--uib-blue-dark); }
 </style>
 </head>
 <body>
 
-<h1>Ionize — the author–reviewer graph</h1>
-<p class="sub">Queries over the graph the RDD job built in the Spark + Ozone cluster.
-Every query is a <b>job</b>: the API queues it (bounded) and answers
-<code>202 + Location</code>; this page polls <code>/query/&lt;id&gt;</code> until done —
-like a real deployment that protects itself instead of running a job per click.</p>
+<a class="skip-link" href="#main-content">Skip to main content</a>
 
-<div id="health">loading health…</div>
+<header class="site-header">
+  <div class="container header-top">
+    <span class="brand"><span class="brand-name">Ionize</span>
+      <span class="brand-sub">ozone so you can make it spark.</span></span>
+  </div>
+  <nav class="nav-bar" aria-label="status">
+    <div class="container nav-bar-inner">
+      Queries are jobs: the API queues them (bounded) and answers
+      <code>202 + Location</code> — this page polls until done, like a real
+      deployment that protects itself instead of running a job per click.
+    </div>
+  </nav>
+</header>
 
-<section>
-  <h2>How many reviews does an author have?</h2>
+<main class="container" id="main-content">
+
+<h1>Assignment queries</h1>
+<p class="section-intro">Both pickers below are <b>query results</b>: ask for
+the authors with more than N reviews, or the users sharing K or more common
+edges, and the API's answer populates the list — so what you select is
+always a verified query answer.</p>
+
+<section class="card">
+  <h2>How many reviews does an author have? <small>(Q2, parameterized)</small></h2>
+  <div class="picker-row">
+    <label for="n1">Authors with more than</label>
+    <input type="number" id="n1" class="n-input" value="2" min="0">
+    <label for="n1">reviews</label>
+    <button class="btn btn-small" id="find1">Find authors</button>
+  </div>
+  <div class="result pending" id="res1q">the options below are the answer to the query above — run it to fill the list</div>
   <div class="row">
     <select id="author1"></select>
-    <button id="btn1">Ask the graph</button>
+    <button class="btn" id="btn1" disabled>Count reviewers</button>
   </div>
   <div class="result" id="res1"></div>
 </section>
 
-<section>
-  <h2>Reviewers distribution <small style="color:var(--mut)">(Q1: distinct reviewers per author, whole graph)</small></h2>
+<section class="card">
+  <h2>Review ratings of an author <small>(the chart that changes with every author)</small></h2>
   <div class="row">
     <select id="author2"></select>
-    <button id="btn2">Plot distribution + this author's reviewers</button>
+    <button class="btn" id="btn2" disabled>Ratings chart + reviewers</button>
   </div>
-  <canvas id="chart" width="560" height="240" hidden></canvas>
+  <canvas id="chart" width="560" height="250" hidden></canvas>
   <div class="result" id="res2"></div>
-  <div class="result" id="res2b"></div>
 </section>
 
-<section>
-  <h2>Recommendations for a user <small style="color:var(--mut)">(users with ≥ 2 common edges)</small></h2>
+<section class="card">
+  <h2>Recommendations for a user <small>(users with ≥ K common edges)</small></h2>
+  <div class="picker-row">
+    <label for="k3">Users sharing at least</label>
+    <input type="number" id="k3" class="n-input" value="2" min="1">
+    <label for="k3">common edges</label>
+    <button class="btn btn-small" id="find3">Find users</button>
+  </div>
+  <div class="result pending" id="res3q">the options below are the answer to the query above — run it to fill the list</div>
   <div class="row">
     <select id="user3"></select>
-    <button id="btn3">Recommend</button>
+    <button class="btn" id="btn3" disabled>Recommend</button>
   </div>
   <div class="result" id="res3"></div>
+  <span class="helptext">Pairs come from the augmented graph (raw reviews +
+  <code>extra/reviews-extra.csv</code>, the synthetic file that makes the
+  2+ common edges situation happen).</span>
 </section>
+
+</main>
 
 <script>
 "use strict";
@@ -82,64 +179,52 @@ const timingLine = t => t && t.total_ms != null
   ? `${ms(t.total_ms)} total · queued ${ms(t.queued_ms)} · computed ${ms(t.compute_ms)}`
   : "";
 
-async function health() {
-  try {
-    const r = await fetch("/health");
-    $("health").textContent = await r.text();
-  } catch (e) { $("health").textContent = "API unreachable"; }
-}
-setInterval(health, 5000);
-health();
+/* ---- theme: light only, no toggle ---- */
 
-async function fill(select, url) {
-  const list = await (await fetch(url)).json();
-  select.innerHTML = list.map(x =>
-    `<option value="${x.id}">${x.name ? x.name + " (" + x.id + ")" : x.id}</option>`).join("");
-}
-fill($("author1"), "/authors");
-fill($("author2"), "/authors");
-fill($("user3"), "/users");
-
-function busy(res, label) {
-  const t0 = performance.now();
-  res.className = "result pending";
-  const tick = setInterval(() => {
-    res.textContent = `${label}… (${((performance.now() - t0) / 1000).toFixed(1)}s)`;
-  }, 200);
-  return { tick, t0, stop: () => clearInterval(tick) };
+function palette() {
+  const s = getComputedStyle(document.documentElement);
+  const v = n => s.getPropertyValue(n).trim();
+  return { blue: v("--uib-blue"), border: v("--uib-border"),
+           text: v("--text"), muted: v("--text-muted") };
 }
 
+/* ---- the job pattern: POST 202 + poll until done ---- */
 async function ask(query, param, res, render) {
-  const b = busy(res, "job queued");
-  const btn = res.closest("section").querySelector("button");
-  btn.disabled = true;
+  const t0 = performance.now();
+  const btn = res.closest(".card").querySelector(".btn:not(.btn-small)");
+  const small = res.closest(".card").querySelector(".btn-small");
+  const locked = [btn, small].filter(Boolean);
+  locked.forEach(b => b.disabled = true);
+  res.className = "result pending";
+  delete res.dataset.stage;
+  res.textContent = "job queued…";
+  const tick = setInterval(() => {
+    res.textContent = `${res.dataset.stage || "queued"}… (${((performance.now() - t0) / 1000).toFixed(1)}s)`;
+  }, 200);
   try {
     const r = await fetch("/query", {
       method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(param ? { query, param } : { query }),
+      body: JSON.stringify(param == null || param === "" ? { query } : { query, param }),
     });
-    if (r.status === 503) {
-      const d = await r.json();
-      b.stop(); btn.disabled = false;
-      res.className = "result err";
-      res.textContent = `${d.error} (503 + Retry-After — backpressure, the queue is bounded)`;
-      return;
-    }
     if (!r.ok) {
       const d = await r.json();
-      b.stop(); btn.disabled = false;
+      clearInterval(tick);
+      locked.forEach(b => b.disabled = false);
       res.className = "result err";
-      res.textContent = `HTTP ${r.status}: ${d.error || "failed"}`;
+      res.textContent = `HTTP ${r.status}${r.status === 503 ? " + Retry-After (backpressure: the queue is bounded)" : ""}: ${d.error}`;
       return;
     }
     const job = (await r.json()).job_id;
     for (;;) {
       const d = await (await fetch("/query/" + job)).json();
-      if (d.status === "running") res.textContent = `running… (${((performance.now() - b.t0) / 1000).toFixed(1)}s)`;
+      if (d.status === "running") res.dataset.stage = "running";
       if (d.status === "done") {
-        b.stop(); btn.disabled = false;
-        const wall = Math.round(performance.now() - b.t0);
+        clearInterval(tick);
+        const wall = Math.round(performance.now() - t0);
         res.className = "result";
+        // re-arm first: the result callbacks leave the buttons usable, and
+        // the find callbacks re-disable them when their list is empty
+        locked.forEach(b => b.disabled = false);
         render(d);
         res.insertAdjacentHTML("beforeend",
           `<div class="timing">your click → result: ${ms(wall)} · server: ${timingLine(d.timing)}</div>`);
@@ -148,73 +233,120 @@ async function ask(query, param, res, render) {
       await new Promise(r => setTimeout(r, 400));
     }
   } catch (e) {
-    b.stop(); btn.disabled = false;
+    clearInterval(tick);
+    locked.forEach(b => b.disabled = false);
     res.className = "result err";
     res.textContent = String(e);
   }
 }
 
+/* ---- widget 1: query-driven author picker + review count ---- */
+async function findAuthors() {
+  const n = $("n1").value;
+  $("btn1").disabled = true; $("btn2").disabled = true;
+  await ask("authors_with_reviews_over", n, $("res1q"), d => {
+    const r = d.result;
+    const opts = r.authors.map(a =>
+      `<option value="${a.id}">${a.name || a.id} — ${a.reviews} reviews</option>`).join("");
+    $("author1").innerHTML = opts;
+    $("author2").innerHTML = opts;
+    const from = r.authors.length ? ` (from ${r.authors[0].reviews} down to ${r.authors[r.authors.length - 1].reviews})` : "";
+    $("res1q").innerHTML = `<b>${r.authors.length}</b> authors with more than ` +
+      `${r.more_than} reviews${from}${r.note ? " — " + r.note : ""}`;
+    $("btn1").disabled = !r.authors.length;
+    $("btn2").disabled = !r.authors.length;
+  });
+}
+
+$("find1").onclick = findAuthors;
+
 $("btn1").onclick = () =>
   ask("reviews_of_author", $("author1").value, $("res1"), d => {
     const a = d.result;
     $("res1").innerHTML =
-      `<span class="big">${a.reviews.toLocaleString("en-US")}</span> reviews for ` +
-      `<b>${a.name || a.author_id}</b> (${a.distinct_reviewers} distinct reviewer${a.distinct_reviewers === 1 ? "" : "s"})`;
+      `<span class="big">${a.distinct_reviewers}</span> distinct reviewer${a.distinct_reviewers === 1 ? "" : "s"} for ` +
+      `<b>${a.name || a.author_id}</b> (${a.reviews.toLocaleString("en-US")} reviews)`;
   });
 
-function drawChart(histogram) {
-  const cv = $("chart"), ctx = cv.getContext("2d");
+/* ---- widget 2: the per-author ratings chart (differs per author) ---- */
+let lastRatings = null;
+
+function drawRatings(res) {
+  const cv = $("chart"), ctx = cv.getContext("2d"), p = palette();
   cv.hidden = false;
   ctx.clearRect(0, 0, cv.width, cv.height);
-  const max = Math.max(...histogram.map(h => h.entities));
-  const W = cv.width, H = cv.height, pad = 40, bw = 120, gap = 40;
-  histogram.forEach((h, i) => {
-    const x = pad + i * (bw + gap), bh = Math.round((H - 2 * pad) * h.entities / max);
-    ctx.fillStyle = "#b4552d";
-    ctx.fillRect(x, H - pad - bh, bw, bh);
-    ctx.fillStyle = "#1d2530";
-    ctx.font = "14px system-ui";
+  const graphMap = Object.fromEntries(res.graph.map(g => [g.rating, g.count]));
+  const graphTotal = res.graph.reduce((a, g) => a + g.count, 0);
+  const pad = 46, W = cv.width, H = cv.height, plotH = H - pad - 34;
+  const bucketW = (W - 2 * pad) / 6, bw = (bucketW - 10) / 2;
+  res.ratings.forEach((r, i) => {
+    const x0 = pad + i * bucketW;
+    const aH = Math.round(plotH * r.count / Math.max(res.total_reviews, 1));
+    const gH = Math.round(plotH * (graphMap[r.rating] || 0) / Math.max(graphTotal, 1));
+    ctx.fillStyle = p.blue;
+    ctx.fillRect(x0 + 2, pad + plotH - aH, bw, aH);
+    ctx.fillStyle = p.border;
+    ctx.fillRect(x0 + 2 + bw + 6, pad + plotH - gH, bw, gH);
+    ctx.fillStyle = p.text;
+    ctx.font = "11px Arial";
     ctx.textAlign = "center";
-    ctx.fillText(h.entities.toLocaleString("en-US") + " authors", x + bw / 2, H - pad - bh - 8);
-    ctx.font = "12px system-ui";
-    ctx.fillText(`${h.n} reviewer${h.n === 1 ? "" : "s"}`, x + bw / 2, H - pad + 16);
+    if (r.count) ctx.fillText(String(r.count), x0 + 2 + bw / 2, pad + plotH - aH - 4);
+    ctx.fillStyle = p.muted;
+    ctx.font = "12px Arial";
+    ctx.fillText(r.rating + "★", x0 + bucketW / 2, H - 14);
+  });
+  ctx.textAlign = "left";
+  ctx.fillStyle = p.blue; ctx.fillRect(W - 208, 8, 12, 12);
+  ctx.fillStyle = p.text; ctx.font = "12px Arial";
+  ctx.fillText(`author (${res.total_reviews} reviews)`, W - 192, 18);
+  ctx.fillStyle = p.border; ctx.fillRect(W - 84, 8, 12, 12);
+  ctx.fillStyle = p.text;
+  ctx.fillText(`whole graph (${graphTotal})`, W - 68, 18);
+}
+
+$("btn2").onclick = () =>
+  ask("ratings_of_author", $("author2").value, $("res2"), d => {
+    const a = d.result;
+    lastRatings = a;
+    drawRatings(a);
+    const who = a.reviewers.map(u => `${u.name || u.id} (${u.id})`).join(", ");
+    $("res2").innerHTML =
+      `<b>${a.name || a.author_id}</b>: ${a.total_reviews} reviews, average ` +
+      `${a.average_rating}★, ${a.distinct_reviewers} distinct reviewer${a.distinct_reviewers === 1 ? "" : "s"}` +
+      (a.reviewers.length ? `: ${who}` : "") +
+      `<div class="timing">server: ${timingLine(d.timing)}</div>`;
+  });
+
+/* ---- widget 3: query-driven user picker + recommendations ---- */
+async function findUsers() {
+  const k = $("k3").value;
+  $("btn3").disabled = true;
+  await ask("users_with_common_edges", k, $("res3q"), d => {
+    const r = d.result;
+    $("user3").innerHTML = r.users.map(u =>
+      `<option value="${u.id}">${u.name || u.id} — ${u.qualifying_pairs} pair${u.qualifying_pairs === 1 ? "" : "s"}, up to ${u.max_common_edges} common edges</option>`).join("");
+    $("res3q").innerHTML = r.users.length
+      ? `<b>${r.users.length}</b> users appear in pairs sharing ≥ ${r.at_least} common edges`
+      : r.note;
+    $("btn3").disabled = !r.users.length;
   });
 }
 
-$("btn2").onclick = () => {
-  const author = $("author2").value;
-  $("chart").hidden = true;
-  $("res2").innerHTML = "";
-  $("res2b").innerHTML = "";
-  ask("reviewers_distribution", null, $("res2"), d => {
-    drawChart(d.result.histogram);
-    const s = d.result;
-    $("res2").innerHTML =
-      `min ${s.min} · median ${s.median} · mean ${s.mean} · max ${s.max} over ${s.n_entities} authors` +
-      `<div class="timing">server: ${timingLine(d.timing)}</div>`;
-  });
-  ask("reviewers_of_author", author, $("res2b"), d => {
-    const a = d.result;
-    const who = a.reviewers.map(u => `${u.name || u.id} (${u.id})`).join(", ");
-    $("res2b").innerHTML =
-      `<b>${a.name || a.author_id}</b> has ${a.distinct_reviewers} distinct reviewer${a.distinct_reviewers === 1 ? "" : "s"}: ${who}` +
-      `<div class="timing">server: ${timingLine(d.timing)}</div>`;
-  });
-};
+$("find3").onclick = findUsers;
 
 $("btn3").onclick = () =>
   ask("recommendations_for_user", $("user3").value, $("res3"), d => {
     const r = d.result;
-    if (!r.pairs.length) {
-      $("res3").innerHTML = `${r.name || r.user_id}: ${r.note}`;
-      return;
-    }
+    if (!r.pairs.length) { $("res3").textContent = `${r.name || r.user_id}: ${r.note}`; return; }
+    const who = u => u.name ? `${u.name} (${u.id})` : u.id;
     $("res3").innerHTML = `For <b>${r.name || r.user_id}</b>, users sharing ≥ 2 common edges: ` +
       r.pairs.map(p =>
-        `<div class="pair">with <b>${p.other_user}</b> (${p.common_edges} common edges) → ` +
+        `<div class="pair">with <b>${who(p.other_user)}</b> (${p.common_edges} common edges) → ` +
         `recommend author${p.recommended_authors.length === 1 ? "" : "s"} ` +
-        `${p.recommended_authors.join(", ")}</div>`).join("");
+        `${p.recommended_authors.map(who).join(", ")}</div>`).join("");
   });
+
+/* nothing runs on load: every query waits for its button click */
 </script>
 </body>
 </html>

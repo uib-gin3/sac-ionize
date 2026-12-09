@@ -132,9 +132,14 @@ care.
 The queries of the assignment, served as a web application would use them:
 `ionize-api` (bottle, `api/app.py`, port 8000) serves the static page and a
 JSON API over the *precomputed* RDD results. `./run-graph` once, and
-`http://localhost:8000` is the app: pick an author and see how many reviews
-it has, plot the reviewers-per-author distribution, pick a user and get its
-recommendations — with visible queued → running → done polling.
+`http://localhost:8000` is the app: the pickers themselves are query
+results (authors with more than N reviews; users sharing K or more common
+edges), then pick an author and see how many reviews it has or its
+ratings chart, pick a verified user and get its recommendations — with
+visible queued → running → done polling and per-query timings. The
+styling is the corporate identity of the University of the Balearic
+Islands (institutional blue Pantone 300C, as in the BSAI portal) on
+plain white: light theme only, no dark mode.
 
 The API answers queries as **jobs** (`202 Accepted` + `Location:
 /query/<id>`, poll `GET /query/<id>` until `done`), exactly the pattern a
@@ -151,10 +156,22 @@ real deployment uses to not overload itself with one Spark job per click:
 | endpoint | what |
 |---|---|
 | `GET /health` | plain text: graph size, redis, queue depth, workers |
-| `GET /authors`, `GET /users` | the pickers (ids + names from the dataset CSVs) |
-| `POST /query` | enqueue a job: `reviews_of_author`, `reviewers_of_author`, `reviewers_distribution`, `recommendations_for_user` |
+| `GET /authors`, `GET /users` | static pickers (ids + names from the dataset CSVs) |
+| `POST /query` | enqueue a job (all queries below) |
 | `GET /query/<id>` | poll: `pending` → `running` → `done` + result + timing |
 | `DELETE /query/<id>` | drop a job |
+
+The queries, all jobs:
+
+| query | param | what |
+|---|---|---|
+| `reviews_of_author` | `author_id` | Q2, parameterized: the review count (+ distinct reviewers) |
+| `reviewers_of_author` | `author_id` | Q1 for one author: its reviewers with names |
+| `ratings_of_author` | `author_id` | the 0–5★ histogram of its reviews next to the graph-wide one (the webapp chart: Dav Pilkey is 12×1★+12×5★, most authors are 5★ walls) |
+| `authors_with_reviews_over` | `n` (default 2) | query-driven author picker: authors with more than n reviews, counts included — with n=2 all 112 qualify (min is 9); n=30 leaves just Alexandra Noir's 39 |
+| `reviewers_distribution` | — | Q1: the reviewers-per-author histogram + stats |
+| `users_with_common_edges` | `k` (default 2, ≥ per the assignment's "2*") | query-driven user picker: users appearing in qualifying pairs with their pair counts (k=2 → 4 users; k=3 → empty, honestly) |
+| `recommendations_for_user` | `user_id` | Q3, parameterized: the qualifying pairs and what to recommend this user, with the display names of the other users and of the recommended authors |
 
 Every job is timed (`queued_ms` in the bounded queue, `compute_ms` the
 worker, `total_ms`) so the page shows not just the result but what it cost.
@@ -323,6 +340,19 @@ in-process answer (stdlib `queue.Queue` + threads) would work too, but
 moves out-of-process exactly when the API scales to multiple workers;
 Redis was chosen over it to make the queue real.
 
+The webapp (`web/index.html`, single file, no frameworks, no CDN) is where
+the pickers stop being static lists: "authors with more than N reviews"
+and "users sharing K or more common edges" are themselves queries whose
+job results populate the selects, so every option the user picks is a
+verified answer with its count next to it. The ratings chart exists
+because the global reviewers-per-author histogram never changes: the
+per-author 0–5★ distribution (new `ratings_per_author`/`ratings_distribution`
+outputs of the RDD job, with the graph-wide one as reference) is different
+for every author. The CSS is the UIB corporate identity — institutional
+blue Pantone 300C `#0065bd`, border `#c0d3fd`, "UIB sans" — taken from the
+BSAI portal stylesheet, simplified to plain white surfaces (light only,
+no dark theme, no toggle); the canvas charts read the CSS variables.
+
 Sized for a 16 GB laptop: `OZONE_HEAPSIZE` 1 GB per Ozone role, 512 MB
 Spark daemons, 512 MB driver/executors, and `mem_limit` = `memswap_limit`
 per container, so a hungry container is OOM-killed instead of filling swap.
@@ -355,8 +385,8 @@ One trap worth keeping: the ozone jar `ADD`ed into the Spark image lands
 root-owned with mode 600, and the JVM silently skips unreadable jars on a
 wildcard classpath — `RootedOzoneFileSystem` not found until `chmod 0644`.
 
-`./api-test` on the real run: the four queries answer in ~1.5 s each
-(1500 ms simulated latency + ~2 ms of real work; queue wait 1–3 ms), a
+`./api-test` on the real run: the eight queries answer in ~1.5 s each
+(1500 ms simulated latency + ~2 ms of real work; queue wait 0–4 ms), a
 30-post burst accepts 18 and refuses 12 with `503` + `Retry-After: 2`, and
 a finished job stays readable after `docker compose restart ionize-api`
 (job state lives in Redis, not in the API process).
@@ -378,3 +408,6 @@ The used prompts can be found in PROMPT.md
 - GLM-5.3-Flash (opencode): the REST API + webapp over the graph results
   (ionize-api, the Redis job queue, api-test) and the notebook's Q1.1 +
   cell timings (interactions 7-8 of PROMPT.md).
+- GLM-5.3-Flash (opencode): the query-driven pickers, the per-author
+  ratings chart (new RDD outputs), and the UIB corporate styling
+  (interactions 9-10 of PROMPT.md).
