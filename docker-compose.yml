@@ -209,14 +209,9 @@ services:
       - ./graph:/graph
 
   # The REST API + webapp over the precomputed RDD graph results. Queries
-  # are jobs: the API answers 202 + Location and the client polls until
-  # done; the bounded Redis queue gives backpressure (503 + Retry-After)
-  # when too many jobs arrive. Static page served by the same bottle app.
-  redis:
-    image: redis:8-alpine
-    mem_limit: 128m
-    memswap_limit: 128m
-
+  # answer directly (the batch already did the expensive work), same shape
+  # as the bash engine so the webapp can switch engines. Static page
+  # served by the same bottle app.
   ionize-api:
     build:
       context: .
@@ -224,15 +219,26 @@ services:
     hostname: ionize-api
     mem_limit: 256m
     memswap_limit: 256m
-    depends_on: [redis]
-    environment:
-      REDIS_HOST: redis
-      QUERY_LATENCY_MS: "1500"   # simulated Spark round-trip per query
-      JOB_WORKERS: "2"
-      QUEUE_MAX: "16"
     ports:
       - "127.0.0.1:8000:8000"   # API + webapp, localhost only
     volumes:
       - ./graph/results:/results:ro
       - ./dataset:/dataset:ro
       - ./web:/web:ro
+
+  # The same queries, computed live with bash tools (awk, cut, sort,
+  # uniq) over the raw CSVs: no Ozone, no Spark, no precomputed results —
+  # the comparison engine of the webapp. Synchronous like ionize-api.
+  ionize-api-bash:
+    build:
+      context: .
+      dockerfile: Dockerfile.api
+    hostname: ionize-api-bash
+    mem_limit: 256m
+    memswap_limit: 256m
+    command: ["gunicorn", "--bind", "0.0.0.0:8001", "--workers", "1", "--threads", "8", "--access-logfile", "-", "bash_api:app"]
+    ports:
+      - "127.0.0.1:8001:8001"   # bash engine API, localhost only
+    volumes:
+      - ./dataset:/dataset:ro
+      - ./extra:/extra:ro

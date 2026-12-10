@@ -4,45 +4,25 @@
 # sac-restad assignment API: bottle, resource routes, plain answers where it
 # makes sense, meaningful status codes and docstrings with the curl.
 #
-# The queries of the assignment are jobs, not function calls: the API takes
-# the query, pushes it into a Redis-backed queue (bounded) and answers
-# 202 + Location immediately; the client polls GET /query/<id> until done.
-# Worker threads consume the queue (BRPOP). When the queue is full the API
-# answers 503 + Retry-After instead of accepting work it cannot serve:
-# backpressure, the same reason a real deployment would answer with polling
-# instead of running a Spark job per click.
-#
-# Every job is timed: created_at (enqueued), started_at (consumed),
-# finished_at (done); the poll answers queued_ms / compute_ms / total_ms.
+# The queries used to be jobs: a bounded Redis queue consumed by worker
+# threads, 202 + Location, polling, 503 + Retry-After, simulated latency
+# (PROMPT.md interaction 7). With the results precomputed by the batch and
+# served in ~2 ms the queue only added moving parts, so the API now answers
+# directly — and the bash engine (api/bash_api.py) does exactly the same,
+# which makes the two comparable.
 
 import csv
 import json
 import os
-import threading
 import time
-import uuid
 
-import redis
 from bottle import Bottle, response, request
 
 app = Bottle()
 
-REDIS_HOST = os.environ.get("REDIS_HOST", "redis")
-REDIS_PORT = int(os.environ.get("REDIS_PORT", "6379"))
-QUEUE_KEY = "ionize:jobs"
-QUEUE_MAX = int(os.environ.get("QUEUE_MAX", "16"))
-JOB_WORKERS = int(os.environ.get("JOB_WORKERS", "2"))
-# The simulated Spark round-trip: on real data the worker would submit the
-# query to the batch engine (spark-submit / Livy) and Spark itself would be
-# the queue; here the results are precomputed and the latency is sleep.
-QUERY_LATENCY = float(os.environ.get("QUERY_LATENCY_MS", "1500")) / 1000.0
-JOB_TTL = 3600  # job hashes expire after an hour; the client polls way sooner
 RESULTS_DIR = os.environ.get("RESULTS_DIR", "/results")
 DATASET_DIR = os.environ.get("DATASET_DIR", "/dataset")
 WEB_DIR = os.environ.get("WEB_DIR", "/web")
-
-mem = redis.Redis(host=REDIS_HOST, port=REDIS_PORT, db=0,
-                  decode_responses=True)
 
 
 ######################### the precomputed graph ##############################
@@ -187,35 +167,6 @@ def q_reviewers_distribution(_param=None):
     return {"of": "distinct reviewers per author", **stats}
 
 
-def _named(entity_id, universe):
-    return {"id": entity_id, "name": universe.get(entity_id, "")}
-
-
-def q_recommendations_for_user(user_id):
-    """Q3, parameterized: the qualifying pairs of this user and what the
-    graph recommends it (the other user's authors it does not know), with
-    the display names of the other users and of the recommended authors."""
-    pairs = []
-    for rec in GRAPH.recommendations:
-        if rec["user_a"] == user_id:
-            other, recommended = rec["user_b"], rec["recommended_to_a"]
-        elif rec["user_b"] == user_id:
-            other, recommended = rec["user_a"], rec["recommended_to_b"]
-        else:
-            continue
-        pairs.append({
-            "other_user": _named(other, GRAPH.user_names),
-            "common_edges": rec["common_edges"],
-            "recommended_authors": [_named(a, GRAPH.author_names)
-                                    for a in recommended],
-        })
-    return {"user_id": user_id,
-            "name": GRAPH.user_names.get(user_id, ""),
-            "pairs": pairs,
-            "note": "" if pairs else
-            "no pair shares >= 2 common edges with this user"}
-
-
 def q_ratings_of_author(author_id):
     """The selected author's review-rating histogram (0..5 stars) next to
     the graph-wide one: this is what makes the webapp chart different for
@@ -268,6 +219,35 @@ def q_users_with_common_edges(k):
             f"no pair shares {k} or more common edges on this data"}
 
 
+def _named(entity_id, universe):
+    return {"id": entity_id, "name": universe.get(entity_id, "")}
+
+
+def q_recommendations_for_user(user_id):
+    """Q3, parameterized: the qualifying pairs of this user and what the
+    graph recommends it (the other user's authors it does not know), with
+    the display names of the other users and of the recommended authors."""
+    pairs = []
+    for rec in GRAPH.recommendations:
+        if rec["user_a"] == user_id:
+            other, recommended = rec["user_b"], rec["recommended_to_a"]
+        elif rec["user_b"] == user_id:
+            other, recommended = rec["user_a"], rec["recommended_to_b"]
+        else:
+            continue
+        pairs.append({
+            "other_user": _named(other, GRAPH.user_names),
+            "common_edges": rec["common_edges"],
+            "recommended_authors": [_named(a, GRAPH.author_names)
+                                    for a in recommended],
+        })
+    return {"user_id": user_id,
+            "name": GRAPH.user_names.get(user_id, ""),
+            "pairs": pairs,
+            "note": "" if pairs else
+            "no pair shares >= 2 common edges with this user"}
+
+
 QUERIES = {
     "reviews_of_author": q_reviews_of_author,
     "reviewers_of_author": q_reviewers_of_author,
@@ -301,8 +281,7 @@ def _threshold(param, default, minimum, name):
 
 def validate_param(query, param):
     """-> (normalized_param, (status, message) or None). Entity ids must
-    exist (404), thresholds must be integers (422) and default sensibly.
-    The normalized value is what the job stores and computes with."""
+    exist (404), thresholds must be integers (422) and default sensibly."""
     if query in ("reviews_of_author", "reviewers_of_author"):
         return _entity(param, GRAPH.reviews_per_author, "author_id")
     if query == "ratings_of_author":
@@ -314,72 +293,6 @@ def validate_param(query, param):
     if query == "users_with_common_edges":
         return _threshold(param, 2, 1, "k")
     return None, None  # reviewers_distribution takes no param
-
-
-######################### the job machinery ##################################
-
-def job_key(job_id):
-    return f"ionize:job:{job_id}"
-
-
-def json_response(payload, status=200):
-    response.status = status
-    response.content_type = "application/json"
-    return json.dumps(payload, indent=2)
-
-
-def timings(job):
-    """queued_ms / compute_ms / total_ms out of the job timestamps."""
-    created = float(job.get("created_at", 0) or 0)
-    started = job.get("started_at")
-    finished = job.get("finished_at")
-    out = {}
-    if started:
-        out["queued_ms"] = int((float(started) - created) * 1000)
-    if finished:
-        out["compute_ms"] = int((float(finished) - float(started)) * 1000)
-        out["total_ms"] = int((float(finished) - created) * 1000)
-    elif started:
-        out["compute_so_far_ms"] = int((time.time() - float(started)) * 1000)
-    return out
-
-
-def worker(n):
-    """Consume the queue: BRPOP, simulate the Spark round-trip, compute."""
-    while True:
-        item = mem.brpop(QUEUE_KEY, timeout=1)
-        if not item:
-            continue
-        job_id = item[1]
-        job = mem.hgetall(job_key(job_id))
-        if not job or job.get("status") == "cancelled":
-            continue  # deleted/cancelled while pending
-        mem.hset(job_key(job_id), mapping={"status": "running",
-                                           "started_at": time.time()})
-        time.sleep(QUERY_LATENCY)
-        try:
-            param = json.loads(job.get("param") or "null")
-            result = QUERIES[job["query"]](param)
-        except Exception as exc:  # the job answers the error, not 5xx
-            payload = {"status": "done", "error": str(exc)}
-        else:
-            payload = {"status": "done", "result": result}
-        if mem.exists(job_key(job_id)):  # a DELETE may have removed it meanwhile
-            mem.hset(job_key(job_id), mapping={"finished_at": time.time(),
-                                               "result": json.dumps(payload)})
-
-
-def start_workers():
-    global _WORKERS_STARTED
-    if _WORKERS_STARTED:
-        return  # guard against double import (reload etc.)
-    _WORKERS_STARTED = True
-    for n in range(JOB_WORKERS):
-        threading.Thread(target=worker, args=(n,), daemon=True,
-                         name=f"job-worker-{n}").start()
-
-
-_WORKERS_STARTED = False
 
 
 ######################### the routes #########################################
@@ -398,31 +311,26 @@ def set_final_headers():
                             f"{time.time() - start:.4f}s")
 
 
+def json_response(payload, status=200):
+    response.status = status
+    response.content_type = "application/json"
+    return json.dumps(payload, indent=2)
+
+
 @app.get("/health")
 def health():
     """
-    " Always answers; 200 while it can serve (even with degraded parts).
-    "
     "   curl localhost:8000/health
     "
     "   200 OK
-    "   healthy, graph: 114 edges over 112 authors and 107 users,
-    "   redis: ok, queue: 0/16, workers: 2, latency: 1.5s/query
+    "   healthy, graph: 114 edges over 112 authors and 107 users
     """
-    redis_ok = True
-    try:
-        mem.ping()
-        queue_len = mem.llen(QUEUE_KEY)
-    except redis.exceptions.RedisError:
-        redis_ok = False
-        queue_len = 0
     graph = (f"graph: {GRAPH.n_edges} edges over "
              f"{len(GRAPH.reviewers_per_author)} authors and "
-             f"{len(GRAPH.user_list())} users") if GRAPH.loaded \
+             f"{len(GRAPH.user_list())} users (batch results, run "
+             f"./run-graph to refresh)") if GRAPH.loaded \
         else "graph: no results yet (run ./run-graph)"
-    jobs = f"redis: {'ok' if redis_ok else 'down'}, queue: {queue_len}/{QUEUE_MAX}"
-    return f"healthy, {graph}, {jobs}, workers: {JOB_WORKERS}, " \
-           f"latency: {QUERY_LATENCY:.1f}s/query"
+    return f"healthy, {graph}"
 
 
 @app.get("/authors")
@@ -431,9 +339,6 @@ def authors():
     " The authors of the graph with their names, for the pickers.
     "
     "   curl localhost:8000/authors
-    "
-    "   200 OK
-    "   [{"id": "33280", "name": "Dav Pilkey"}, ...]
     """
     return json_response(GRAPH.author_list())
 
@@ -444,27 +349,26 @@ def users():
     " The reviewers (users) of the graph with their names.
     "
     "   curl localhost:8000/users
-    "
-    "   200 OK
-    "   [{"id": "108765121", "name": "Megan"}, ...]
     """
     return json_response(GRAPH.user_list())
 
 
 @app.post("/query")
-def enqueue():
+def query():
     """
-    " Queue a query of the assignment as a job; answer 202 + Location
-    " immediately, poll GET /query/<id> until done. When the bounded queue
-    " is full: 503 + Retry-After (backpressure instead of overload).
+    " Answer a query of the assignment directly (the results are
+    " precomputed by the RDD batch): no queue, no polling.
     "
     "   curl -X POST localhost:8000/query \\
     "        -H 'Content-Type: application/json' \\
     "        -d '{"query": "reviews_of_author", "param": "17168715"}'
     "
-    "   202 Accepted
-    "   {"job_id": "3db3123f21314", "status": "pending"}
+    "   200 OK
+    "   {"query": "reviews_of_author", "result": {"reviews": 39, ...},
+    "    "timing": {"total_ms": 2}}
     """
+    started = request.environ.get("REQUEST_START_TIME", time.time())
+
     try:
         body = request.json
         if not isinstance(body, dict):
@@ -472,77 +376,29 @@ def enqueue():
     except Exception:
         return json_response({"error": "body must be a JSON object"}, 422)
 
-    query = body.get("query")
-    if query not in QUERIES:
+    query_name = body.get("query")
+    if query_name not in QUERIES:
         known = ", ".join(sorted(QUERIES))
         return json_response(
-            {"error": f"unknown query {query!r}", "queries": known}, 422)
+            {"error": f"unknown query {query_name!r}", "queries": known}, 422)
 
-    param, error = validate_param(query, body.get("param"))
+    param, error = validate_param(query_name, body.get("param"))
     if error:
         return json_response({"error": error[1]}, error[0])
 
+    compute_started = time.time()
     try:
-        queue_len = mem.llen(QUEUE_KEY)
-    except redis.exceptions.RedisError:
-        return json_response({"error": "job store (redis) is down"}, 503)
-    if queue_len >= QUEUE_MAX:
-        response.set_header("Retry-After", "2")
-        return json_response(
-            {"error": f"queue full ({QUEUE_MAX} jobs), try again in a moment",
-             "queue_len": queue_len}, 503)
-
-    job_id = uuid.uuid4().hex[:12]
-    now = time.time()
-    pipe = mem.pipeline()
-    pipe.lpush(QUEUE_KEY, job_id)
-    pipe.hset(job_key(job_id), mapping={
-        "status": "pending", "query": query,
-        "param": json.dumps(param), "created_at": now})
-    pipe.expire(job_key(job_id), JOB_TTL)
-    pipe.execute()
-
-    response.set_header("Location", f"/query/{job_id}")
-    return json_response({"job_id": job_id, "status": "pending",
-                          "query": query}, 202)
-
-
-@app.get("/query/<job_id>")
-def poll(job_id):
-    """
-    " The job: status pending/running/done and, when done, the result plus
-    " the timing breakdown (queued_ms, compute_ms, total_ms).
-    "
-    "   curl localhost:8000/query/3db3123f21314
-    "
-    "   200 OK
-    "   {"status": "done", "result": {...}, "timing": {"total_ms": 2341, ...}}
-    """
-    job = mem.hgetall(job_key(job_id))
-    if not job:
-        return json_response({"error": f"job {job_id} does not exist"}, 404)
-    payload = {"job_id": job_id, "status": job["status"],
-               "query": job.get("query"), "timing": timings(job)}
-    if job.get("result"):
-        payload.update(json.loads(job["result"]))
-    return json_response(payload)
-
-
-@app.delete("/query/<job_id>")
-def cancel(job_id):
-    """
-    " Drop a job: it will never be done.
-    "
-    "   curl -X DELETE localhost:8000/query/3db3123f21314
-    "
-    "   204 No Content
-    """
-    if not mem.exists(job_key(job_id)):
-        return json_response({"error": f"job {job_id} does not exist"}, 404)
-    mem.lrem(QUEUE_KEY, 0, job_id)
-    mem.hset(job_key(job_id), mapping={"status": "cancelled"})
-    mem.delete(job_key(job_id))
-    response.status = 204
+        result = QUERIES[query_name](param)
+    except Exception as exc:
+        return json_response({"error": str(exc)}, 500)
+    return json_response({
+        "query": query_name,
+        "result": result,
+        "timing": {
+            "compute_ms": int((time.time() - compute_started) * 1000),
+            "total_ms": int((time.time() - started) * 1000),
+        },
+    })
 
 
 @app.get("/")
@@ -551,10 +407,3 @@ def index():
     """The static webapp that calls this API."""
     response.content_type = "text/html"
     return open(f"{WEB_DIR}/index.html", "rb").read()
-
-
-start_workers()
-
-if __name__ == "__main__":
-    from bottle import run
-    run(app, host="127.0.0.1", port=8000, reloader=True, debug=True)

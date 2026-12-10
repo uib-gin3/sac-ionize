@@ -58,8 +58,9 @@ connector (plus a jupyter variant for the notebook service).
 
 Watch: SCM http://localhost:9876, OM http://localhost:9874, Recon
 http://localhost:9888, Spark master http://localhost:8080 (workers at
-8081, 8082 and 8083), Jupyter http://localhost:8888 and the API + webapp
-http://localhost:8000 (both localhost only).
+8081, 8082 and 8083), Jupyter http://localhost:8888, the spark engine
+http://localhost:8000 and the bash engine http://localhost:8001 (the last
+three, localhost only).
 
 The cluster becomes writable when SCM leaves safe mode: the 3 datanodes
 register and the first RATIS/THREE pipeline opens (~1 minute; `./load-dataset`
@@ -129,37 +130,37 @@ care.
 
 ### REST API + webapp
 
-The queries of the assignment, served as a web application would use them:
+The queries of the assignment, served as a web application would use them.
 `ionize-api` (bottle, `api/app.py`, port 8000) serves the static page and a
-JSON API over the *precomputed* RDD results. `./run-graph` once, and
-`http://localhost:8000` is the app: the pickers themselves are query
-results (authors with more than N reviews; users sharing K or more common
-edges), then pick an author and see how many reviews it has or its
-ratings chart, pick a verified user and get its recommendations — with
-visible queued → running → done polling and per-query timings. The
-styling is the corporate identity of the University of the Balearic
-Islands (institutional blue Pantone 300C, as in the BSAI portal) on
-plain white: light theme only, no dark mode.
+JSON API over the *precomputed* RDD results; `ionize-api-bash`
+(`api/bash_api.py`, port 8001) answers the same queries computing them
+live with bash tools. `./run-graph` once, and `http://localhost:8000` is
+the app: the pickers themselves are query results (authors with more than
+N reviews; users sharing K or more common edges), then pick an author and
+see how many reviews it has or its ratings chart, pick a verified user
+and get its recommendations — every answer carries its timing, and the
+engine selector (spark vs bash) lets you feel the difference. The styling
+is the corporate identity of the University of the Balearic Islands
+(institutional blue Pantone 300C, as in the BSAI portal) on plain white.
 
-The API answers queries as **jobs** (`202 Accepted` + `Location:
-/query/<id>`, poll `GET /query/<id>` until `done`), exactly the pattern a
-real deployment uses to not overload itself with one Spark job per click:
+Both engines answer directly — the expensive graph work is batch, so the
+APIs are thin, stateless and fast (no queue, no polling: those lived in
+the first design and are documented in PROMPT.md; they would return for
+genuinely expensive live queries):
 
     curl -s -X POST localhost:8000/query \
         -H 'Content-Type: application/json' \
         -d '{"query": "reviews_of_author", "param": "17168715"}'
-    # 202 {"job_id": "3db3123f21314", "status": "pending"}
-    curl -s localhost:8000/query/3db3123f21314
-    # {"status": "done", "result": {"reviews": 39, ...},
-    #  "timing": {"total_ms": 2341, "queued_ms": 812, "compute_ms": 1503}}
+    # 200 {"query": "reviews_of_author",
+    #      "result": {"reviews": 39, "distinct_reviewers": 1, ...},
+    #      "timing": {"compute_ms": 0, "total_ms": 1}}
 
 | endpoint | what |
 |---|---|
-| `GET /health` | plain text: graph size, redis, queue depth, workers |
+| `GET /health` | plain text: graph size (spark) or live counts (bash) |
 | `GET /authors`, `GET /users` | static pickers (ids + names from the dataset CSVs) |
-| `POST /query` | enqueue a job (all queries below) |
-| `GET /query/<id>` | poll: `pending` → `running` → `done` + result + timing |
-| `DELETE /query/<id>` | drop a job |
+| `POST /query` | answer a query directly: one of those below |
+| `OPTIONS /query` | CORS preflight (bash engine; the page at :8000 calls :8001) |
 
 The queries, all jobs:
 
@@ -173,19 +174,19 @@ The queries, all jobs:
 | `users_with_common_edges` | `k` (default 2, ≥ per the assignment's "2*") | query-driven user picker: users appearing in qualifying pairs with their pair counts (k=2 → 4 users; k=3 → empty, honestly) |
 | `recommendations_for_user` | `user_id` | Q3, parameterized: the qualifying pairs and what to recommend this user, with the display names of the other users and of the recommended authors |
 
-Every job is timed (`queued_ms` in the bounded queue, `compute_ms` the
-worker, `total_ms`) so the page shows not just the result but what it cost.
-The queue (a Redis list, `BRPOP`ed by 2 worker threads) is bounded to 16:
-the burst test of the smoke script gets `503 + Retry-After` for the posts
-that arrive when it is full — backpressure instead of overload. The worker
-"latency" (`QUERY_LATENCY_MS`, 1500 by default) simulates the Spark
-round-trip; on real data the worker would submit the query to the batch
-engine — Spark's scheduler *is* the queue — and the API would poll it.
+Every answer is timed (`compute_ms`, the real request handling time) so
+the page shows not just the result but what it cost — and with the engine
+selector, what each engine costs. On real data with expensive live
+queries, this is where the job pattern (queue + poll, PROMPT.md
+interaction 7) would come back: Spark's own scheduler would be the queue
+and the API a thin asynchronous façade over it.
 
-Smoke test everything (health, the 4 queries, errors, burst, restart
-survival):
+Smoke test both engines — the assertions are identical, the timings are
+the comparison (spark serves precomputed results in ~1 ms, bash computes
+live with awk in ~5-85 ms):
 
-    ./api-test
+    ./api-test        # spark engine, http://127.0.0.1:8000
+    ./api-test-bash   # bash engine, http://127.0.0.1:8001
 
 ### Spark
 
@@ -330,20 +331,27 @@ owned by whoever cloned the repo; the port is localhost-only and tokenless.
 
 The API (`ionize-api`) reads the *batch* results the RDD job fetched into
 `./graph/results` (plus author/user names from the dataset CSVs): the
-expensive graph work stays batch, the API serves what the batch produced.
-Queries are jobs — a bounded Redis list consumed by worker threads
-(`BRPOP`), `202` + `Location` + polling, `503` + `Retry-After` when full —
-because that is how a real system answers graph queries without letting
-users queue Spark jobs per click. Job state lives in Redis, so it survives
-an API restart and several replicas could consume the same queue. The
-in-process answer (stdlib `queue.Queue` + threads) would work too, but
-moves out-of-process exactly when the API scales to multiple workers;
-Redis was chosen over it to make the queue real.
+expensive graph work stays batch, the API serves what the batch produced
+in ~1 ms. The first design answered queries as jobs (bounded Redis queue,
+`202` + poll, backpressure) — the right pattern for expensive live
+queries, kept in PROMPT.md history — but with precomputed results and no
+simulation it only added moving parts, so both engines now answer
+directly and statelessly. That made the engine comparison possible and
+honest: `ionize-api-bash` (`api/bash_api.py`) answers the *same* queries
+with the *same* result shapes, computing them live from the raw CSVs with
+bash tools — `cut`/`awk`/`sort`/`uniq` pipelines (gawk with `FPAT`, quote
+aware, for everything after the review-text column), the recommendation
+machinery (edges → per-author user pairs → `sort | uniq -c` → ≥k →
+symmetric difference) in awk, python only as glue (subprocess, names,
+JSON). It needs no Ozone and no Spark: the raw CSVs are read-only mounts.
+On real data, per-click the batch-façade still beats live awk for big
+data — but at this size the shell wins on simplicity, and the timings
+tell the story.
 
 The webapp (`web/index.html`, single file, no frameworks, no CDN) is where
 the pickers stop being static lists: "authors with more than N reviews"
 and "users sharing K or more common edges" are themselves queries whose
-job results populate the selects, so every option the user picks is a
+results populate the selects, so every option the user picks is a
 verified answer with its count next to it. The ratings chart exists
 because the global reviewers-per-author histogram never changes: the
 per-author 0–5★ distribution (new `ratings_per_author`/`ratings_distribution`
@@ -385,11 +393,14 @@ One trap worth keeping: the ozone jar `ADD`ed into the Spark image lands
 root-owned with mode 600, and the JVM silently skips unreadable jars on a
 wildcard classpath — `RootedOzoneFileSystem` not found until `chmod 0644`.
 
-`./api-test` on the real run: the eight queries answer in ~1.5 s each
-(1500 ms simulated latency + ~2 ms of real work; queue wait 0–4 ms), a
-30-post burst accepts 18 and refuses 12 with `503` + `Retry-After: 2`, and
-a finished job stays readable after `docker compose restart ionize-api`
-(job state lives in Redis, not in the API process).
+`./api-test` and `./api-test-bash` on the real run, same assertions, both
+"all good": the spark engine answers its ten checks with `compute 0 ms`
+(reading a precomputed file plus JSON), the bash engine with `compute
+5-85 ms` of real awk (the recommendation machinery, with its pair
+expansion and symmetric difference, is the expensive one at ~35-85 ms).
+That is the whole lesson: the cluster work is worth it as a batch, not as
+a query service — and at this data size, awk is a perfectly good query
+engine.
 
 
 ## AI usage
@@ -411,3 +422,6 @@ The used prompts can be found in PROMPT.md
 - GLM-5.3-Flash (opencode): the query-driven pickers, the per-author
   ratings chart (new RDD outputs), and the UIB corporate styling
   (interactions 9-10 of PROMPT.md).
+- GLM-5.3-Flash (opencode): the simplification to direct answers (queue
+  removed) and the bash engine with the engine selector
+  (interactions 11-18 of PROMPT.md, mostly 18).

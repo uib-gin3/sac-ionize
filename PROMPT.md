@@ -482,3 +482,72 @@ Decisions:
   The `/health` endpoint itself stays, `api-test` still exercises it.
 - Header, nav note, skip-link, cards and the white-only corporate
   styling are unchanged.
+
+## Interaction 18 - a bash engine, and the queue goes away
+
+> The data is really few and I suspect that spack is a little bloated.
+> I would like to have another API that gets the same results but
+> processes the CSVs using bash commands like awk, sed, cut etc.
+> I want the API to be a python that runs those bash commands (and some
+> python glue if needed) and answers the same questins.
+> Then modify the web so the user can ask spark or the bash-python so it
+> can feel the difference with the timiing. Do you think it makes sense
+> or is too complicated?
+>
+> Why there is a simulated round trip?
+
+Follow-up answers:
+
+- On "makes sense or too complicated": it makes sense — the right lesson
+  is that a cluster is for batch, not for per-click queries on tiny data;
+  scoped as a small sync API it is not complicated. The complexity to
+  avoid: no queue for the bash engine (it can answer synchronously) and
+  no fake "fairness" via real spark-submit per query.
+- On the simulated round trip (explained: the job pattern needs
+  observable latency, the cluster stays protected, the batch engine would
+  be the real queue): the user chose "near-zero latency" — and then,
+  "If when run-graph the queries are fast remove the queue and run the
+  api call direcly that way is simpler and also we can compre with the
+  bas."
+
+Decisions:
+
+- The spark API (ionize-api) lost all the job machinery: Redis, the
+  BRPOP workers, `202 + Location`, `GET/DELETE /query/<id>`, the bounded
+  queue with its `503 + Retry-After`, the job hashes and the
+  `QUERY_LATENCY_MS` knob. `POST /query` now validates, computes and
+  answers `200 {"query", "result", "timing": {"compute_ms", "total_ms"}}`
+  — stateless and direct. The redis service left the compose file (and
+  its orphan container was removed); the async pattern stays in the
+  history (interaction 7) and is documented as the pattern that returns
+  for genuinely expensive live queries.
+- `api/bash_api.py`: the same seven queries, the same result shapes, no
+  queue — synchronous by design. The aggregations are bash: `cut`/`awk`/
+  `sort`/`uniq` pipelines over the raw CSVs; gawk with `FPAT`
+  (quote-aware CSV splitting) for anything after the review-text column;
+  the recommendation machinery (distinct edges → pairs of each author's
+  users → `sort | uniq -c` → ≥k → symmetric difference of the two
+  users' author sets) in awk; python only as glue (subprocess, names
+  from author.csv/user.csv, JSON, threshold normalization).
+  New `ionize-api-bash` service on 127.0.0.1:8001 (same image, gawk
+  added to Dockerfile.api): only the dataset and extra CSV mounts, no
+  Ozone, no Spark.
+- The pair machinery runs on the augmented data (raw + the synthetic
+  reviews-extra.csv), exactly like the spark API; Q1, Q2 and the ratings
+  stay pure — mirroring where each output came from.
+- Webapp: an engine selector in the nav strip (spark · precomputed batch
+  vs bash · live awk); one unified sync `ask()` for both engines, the
+  bash base URL derived from `location.hostname` (works for localhost
+  and 127.0.0.1); the nav note now says both engines answer directly and
+  the timing line labels the engine.
+- `api-test` rewritten for the sync flow (no polls, no burst, no restart
+  section); new `api-test-bash` with identical assertions plus CORS
+  checks (`Access-Control-Allow-Origin` on responses, OPTIONS preflight
+  200). Both "all good": spark ~0 ms, bash ~5-85 ms of real awk.
+- Bugs caught by the bash test: the pair pipeline first read only the raw
+  CSV (max common edges = 1 — the qualifying pairs live in the augmented
+  data), and the FPAT regex was passed with literal backslashes (worked
+  anyway, gawk treats `\"` as `"`), while the real killer was FPAT
+  applying to *every* input file: the space-separated pairs file came
+  through as one field per line, so the recommendation program compared
+  garbage — fixed by splitting the pair lines by hand inside the awk.

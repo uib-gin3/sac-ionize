@@ -45,7 +45,13 @@ body { margin: 0; min-height: 100vh; display: flex; flex-direction: column;
 .brand-sub { color: #555; font-size: 0.9rem; }
 
 .nav-bar { background: #ffffff; border-top: 1px solid #c0d3fd; }
-.nav-bar-inner { padding-block: 0.55rem; font-size: 0.9rem; color: #0065bd; }
+.nav-bar-inner { padding-block: 0.55rem; font-size: 0.9rem; color: #0065bd;
+                 display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+                 justify-content: space-between; }
+.engine-row { display: inline-flex; align-items: center; gap: 0.4rem;
+              color: var(--text-muted); }
+.engine-row select { padding: 0.25rem 0.4rem; font-size: 0.85rem; width: auto;
+                     min-width: 0; flex: 0 0 auto; }
 
 main { flex: 1; padding-block: 1.5rem 3rem; }
 h1 { color: var(--uib-blue); border-bottom: 3px solid var(--uib-border);
@@ -109,9 +115,16 @@ b { font-weight: bold; }
   </div>
   <nav class="nav-bar" aria-label="status">
     <div class="container nav-bar-inner">
-      Queries are jobs: the API queues them (bounded) and answers
-      <code>202 + Location</code> — this page polls until done, like a real
-      deployment that protects itself instead of running a job per click.
+      <span>Both engines answer directly: <b>spark</b> serves the results the
+      RDD batch saved, <b>bash</b> computes them live with awk — feel the
+      difference in the timings.</span>
+      <span class="engine-row">
+        <label for="engine">engine:</label>
+        <select id="engine">
+          <option value="spark">spark · precomputed batch</option>
+          <option value="bash">bash · live awk</option>
+        </select>
+      </span>
     </div>
   </nav>
 </header>
@@ -175,9 +188,6 @@ always a verified query answer.</p>
 "use strict";
 const $ = id => document.getElementById(id);
 const ms = n => n == null ? "" : n.toLocaleString("en-US") + " ms";
-const timingLine = t => t && t.total_ms != null
-  ? `${ms(t.total_ms)} total · queued ${ms(t.queued_ms)} · computed ${ms(t.compute_ms)}`
-  : "";
 
 /* ---- theme: light only, no toggle ---- */
 
@@ -188,7 +198,13 @@ function palette() {
            text: v("--text"), muted: v("--text-muted") };
 }
 
-/* ---- the job pattern: POST 202 + poll until done ---- */
+/* ---- the query flow: both engines answer synchronously ---- */
+function base() {
+  return $("engine").value === "bash"
+    ? location.protocol + "//" + location.hostname + ":8001"
+    : "";   // same origin: the page is served by ionize-api
+}
+
 async function ask(query, param, res, render) {
   const t0 = performance.now();
   const btn = res.closest(".card").querySelector(".btn:not(.btn-small)");
@@ -196,44 +212,29 @@ async function ask(query, param, res, render) {
   const locked = [btn, small].filter(Boolean);
   locked.forEach(b => b.disabled = true);
   res.className = "result pending";
-  delete res.dataset.stage;
-  res.textContent = "job queued…";
-  const tick = setInterval(() => {
-    res.textContent = `${res.dataset.stage || "queued"}… (${((performance.now() - t0) / 1000).toFixed(1)}s)`;
-  }, 200);
+  res.textContent = "querying…";
   try {
-    const r = await fetch("/query", {
+    const r = await fetch(base() + "/query", {
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify(param == null || param === "" ? { query } : { query, param }),
     });
     if (!r.ok) {
       const d = await r.json();
-      clearInterval(tick);
       locked.forEach(b => b.disabled = false);
       res.className = "result err";
-      res.textContent = `HTTP ${r.status}${r.status === 503 ? " + Retry-After (backpressure: the queue is bounded)" : ""}: ${d.error}`;
+      res.textContent = `HTTP ${r.status}: ${d.error}`;
       return;
     }
-    const job = (await r.json()).job_id;
-    for (;;) {
-      const d = await (await fetch("/query/" + job)).json();
-      if (d.status === "running") res.dataset.stage = "running";
-      if (d.status === "done") {
-        clearInterval(tick);
-        const wall = Math.round(performance.now() - t0);
-        res.className = "result";
-        // re-arm first: the result callbacks leave the buttons usable, and
-        // the find callbacks re-disable them when their list is empty
-        locked.forEach(b => b.disabled = false);
-        render(d);
-        res.insertAdjacentHTML("beforeend",
-          `<div class="timing">your click → result: ${ms(wall)} · server: ${timingLine(d.timing)}</div>`);
-        return;
-      }
-      await new Promise(r => setTimeout(r, 400));
-    }
+    const d = await r.json();
+    const wall = Math.round(performance.now() - t0);
+    res.className = "result";
+    // re-arm first: the result callbacks leave the buttons usable, and
+    // the find callbacks re-disable them when their list is empty
+    locked.forEach(b => b.disabled = false);
+    render(d);
+    res.insertAdjacentHTML("beforeend",
+      `<div class="timing">your click → result: ${ms(wall)} · server: ${ms(d.timing.total_ms)} (${$("engine").value} engine)</div>`);
   } catch (e) {
-    clearInterval(tick);
     locked.forEach(b => b.disabled = false);
     res.className = "result err";
     res.textContent = String(e);
@@ -313,8 +314,7 @@ $("btn2").onclick = () =>
     $("res2").innerHTML =
       `<b>${a.name || a.author_id}</b>: ${a.total_reviews} reviews, average ` +
       `${a.average_rating}★, ${a.distinct_reviewers} distinct reviewer${a.distinct_reviewers === 1 ? "" : "s"}` +
-      (a.reviewers.length ? `: ${who}` : "") +
-      `<div class="timing">server: ${timingLine(d.timing)}</div>`;
+      (a.reviewers.length ? `: ${who}` : "");
   });
 
 /* ---- widget 3: query-driven user picker + recommendations ---- */

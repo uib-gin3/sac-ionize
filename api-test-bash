@@ -1,0 +1,88 @@
+#!/bin/sh
+# api-test-bash: smoke test of ionize-api-bash, the engine that answers the
+# same queries as ionize-api but computes them live with bash tools (awk,
+# cut, sort, uniq) over the raw CSVs. Same assertions as ./api-test: the
+# results must be identical, the timings are the point of the comparison.
+#
+#   ./api-test-bash                 # against http://127.0.0.1:8001
+#   ./api-test-bash http://host:8001
+set -eu
+
+BASE=${1:-http://127.0.0.1:8001}
+BODY=$(mktemp)
+trap 'rm -f "$BODY"' EXIT
+FAILURES=0
+
+ok() { printf '  ok   %s\n' "$1"; }
+fail() { printf '  FAIL %s\n' "$1"; FAILURES=$((FAILURES + 1)); }
+
+json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" < "$BODY"; }
+
+run_query() { # query param field expected
+    q=$1; p=$2; field=$3; expected=$4
+    case $field in
+        pairs_len) expr="len(d['result']['pairs'])" ;;
+        other_user_name) expr="d['result']['pairs'][0]['other_user']['name']" ;;
+        rec_author_name) expr="d['result']['pairs'][0]['recommended_authors'][0]['name']" ;;
+        authors_len) expr="len(d['result']['authors'])" ;;
+        users_len) expr="len(d['result']['users'])" ;;
+        *)         expr="d['result']['$field']" ;;
+    esac
+    if [ -n "$p" ]; then
+        data="{\"query\": \"$q\", \"param\": \"$p\"}"
+    else
+        data="{\"query\": \"$q\"}"
+    fi
+    status=$(curl -s -o "$BODY" -w '%{http_code}' \
+        -X POST "$BASE/query" -H 'Content-Type: application/json' --data "$data")
+    if [ "$status" != 200 ]; then
+        fail "$q answered (got HTTP $status)"
+        return 0
+    fi
+    got=$(json "$expr")
+    if [ "$got" = "$expected" ]; then
+        t=$(json "'compute %d ms, total %d ms' % (d['timing']['compute_ms'], d['timing']['total_ms'])")
+        ok "$q -> $field = $got  [$t]"
+    else
+        fail "$q -> $field: expected $expected, got $got"
+    fi
+}
+
+echo "== health =="
+curl -s "$BASE/health"; echo
+
+echo "== the assignment queries, computed live with awk =="
+run_query reviews_of_author 17168715 reviews 39
+run_query reviewers_of_author 33280 distinct_reviewers 2
+run_query reviewers_distribution "" n_entities 112
+run_query recommendations_for_user 108765121 pairs_len 3
+run_query recommendations_for_user 108765121 other_user_name "Georgette"
+run_query recommendations_for_user 108765121 rec_author_name "Dav Pilkey"
+run_query ratings_of_author 33280 total_reviews 24
+run_query ratings_of_author 33280 average_rating 3.0
+run_query authors_with_reviews_over 30 authors_len 1
+run_query users_with_common_edges 2 users_len 4
+run_query users_with_common_edges 3 users_len 0
+
+echo "== errors =="
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
+    -H 'Content-Type: application/json' --data '{"query": "reviews_of_author", "param": "99999"}')
+[ "$code" = 404 ] && ok "unknown author -> 404" || fail "unknown author: got $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
+    -H 'Content-Type: application/json' --data '{"query": "recommendations_for_user", "param": "99999"}')
+[ "$code" = 404 ] && ok "unknown user -> 404" || fail "unknown user: got $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
+    -H 'Content-Type: application/json' --data '{"query": "nonsense"}')
+[ "$code" = 422 ] && ok "unknown query -> 422" || fail "unknown query: got $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
+    -H 'Content-Type: application/json' --data '{"query": "users_with_common_edges", "param": "abc"}')
+[ "$code" = 422 ] && ok "non-integer threshold -> 422" || fail "bad threshold: got $code"
+
+echo "== CORS (the webapp at :8000 calls this engine cross-origin) =="
+cors=$(curl -s -D - -o /dev/null "$BASE/health" | grep -i '^Access-Control-Allow-Origin:' | tr -d '\r\n')
+[ -n "$cors" ] && ok "$cors" || fail "no CORS header on responses"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X OPTIONS "$BASE/query")
+[ "$code" = 200 ] && ok "OPTIONS preflight -> 200" || fail "preflight: got $code"
+
+printf '\n%s\n' "$([ "$FAILURES" = 0 ] && echo 'all good' || echo "$FAILURES failures")"
+exit $FAILURES

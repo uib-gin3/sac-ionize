@@ -1,41 +1,23 @@
 #!/bin/sh
-# api-test: smoke test of ionize-api, curl style like the strike- tools.
-# Exercises health, the four queries with their poll cycle and timing
-# fields, the error codes and the backpressure (a burst against the bounded
-# queue). The last step proves job state survives an API restart.
+# api-test: smoke test of ionize-api (the spark engine: it serves the
+# results the RDD batch computed, answering directly). Exercises health,
+# the queries with their timing fields and the error codes. The same
+# assertions run against the bash engine in api-test-bash: identical
+# results, different engine.
 #
 #   ./api-test                 # against http://127.0.0.1:8000
 #   ./api-test http://host:8000
-#   SKIP_RESTART=1 ./api-test  # leave the containers alone
 set -eu
 
 BASE=${1:-http://127.0.0.1:8000}
-HDR=$(mktemp) ; BODY=$(mktemp)
-trap 'rm -f "$HDR" "$BODY"' EXIT
+BODY=$(mktemp)
+trap 'rm -f "$BODY"' EXIT
 FAILURES=0
 
 ok() { printf '  ok   %s\n' "$1"; }
 fail() { printf '  FAIL %s\n' "$1"; FAILURES=$((FAILURES + 1)); }
 
 json() { python3 -c "import json,sys; d=json.load(sys.stdin); print($1)" < "$BODY"; }
-
-wait_drained() { # until /health shows queue: 0
-    for _ in $(seq 1 90); do
-        curl -s "$BASE/health" | grep -q 'queue: 0/' && return 0
-        sleep 0.5
-    done
-    return 1
-}
-
-poll() { # job_id -> prints the final done JSON
-    for _ in $(seq 1 60); do
-        curl -s "$BASE/query/$1" > "$BODY"
-        grep -q '"status": "done"' "$BODY" && return 0
-        sleep 0.3
-    done
-    fail "job $1 did not finish in 18s"
-    return 1
-}
 
 run_query() { # query param field expected
     q=$1; p=$2; field=$3; expected=$4
@@ -45,7 +27,6 @@ run_query() { # query param field expected
         rec_author_name) expr="d['result']['pairs'][0]['recommended_authors'][0]['name']" ;;
         authors_len) expr="len(d['result']['authors'])" ;;
         users_len) expr="len(d['result']['users'])" ;;
-        timing)    expr="d['timing']['total_ms']" ;;
         *)         expr="d['result']['$field']" ;;
     esac
     if [ -n "$p" ]; then
@@ -53,14 +34,15 @@ run_query() { # query param field expected
     else
         data="{\"query\": \"$q\"}"
     fi
-    status=$(curl -s -D "$HDR" -o /dev/null -w '%{http_code}' \
+    status=$(curl -s -o "$BODY" -w '%{http_code}' \
         -X POST "$BASE/query" -H 'Content-Type: application/json' --data "$data")
-    [ "$status" = 202 ] || { fail "$q enqueued (got HTTP $status)"; return 0; }
-    id=$(grep -i '^Location:' "$HDR" | sed 's|.*/||' | tr -d '\r\n')
-    poll "$id" || return 0
+    if [ "$status" != 200 ]; then
+        fail "$q answered (got HTTP $status)"
+        return 0
+    fi
     got=$(json "$expr")
     if [ "$got" = "$expected" ]; then
-        t=$(json "'%d ms total (%s queued, %s computed)' % (d['timing']['total_ms'], d['timing']['queued_ms'], d['timing']['compute_ms'])")
+        t=$(json "'compute %d ms, total %d ms' % (d['timing']['compute_ms'], d['timing']['total_ms'])")
         ok "$q -> $field = $got  [$t]"
     else
         fail "$q -> $field: expected $expected, got $got"
@@ -70,15 +52,13 @@ run_query() { # query param field expected
 echo "== health =="
 curl -s "$BASE/health"; echo
 
-echo "== the assignment queries (async: 202 -> poll -> done) =="
+echo "== the assignment queries (direct answers, precomputed results) =="
 run_query reviews_of_author 17168715 reviews 39
 run_query reviewers_of_author 33280 distinct_reviewers 2
 run_query reviewers_distribution "" n_entities 112
 run_query recommendations_for_user 108765121 pairs_len 3
 run_query recommendations_for_user 108765121 other_user_name "Georgette"
 run_query recommendations_for_user 108765121 rec_author_name "Dav Pilkey"
-
-echo "== the picker queries (query-driven lists) + ratings chart =="
 run_query ratings_of_author 33280 total_reviews 24
 run_query authors_with_reviews_over 30 authors_len 1
 run_query users_with_common_edges 2 users_len 4
@@ -89,48 +69,14 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
     -H 'Content-Type: application/json' --data '{"query": "reviews_of_author", "param": "99999"}')
 [ "$code" = 404 ] && ok "unknown author -> 404" || fail "unknown author: got $code"
 code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
+    -H 'Content-Type: application/json' --data '{"query": "recommendations_for_user", "param": "99999"}')
+[ "$code" = 404 ] && ok "unknown user -> 404" || fail "unknown user: got $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
     -H 'Content-Type: application/json' --data '{"query": "nonsense"}')
 [ "$code" = 422 ] && ok "unknown query -> 422" || fail "unknown query: got $code"
-code=$(curl -s -o /dev/null -w '%{http_code}' "$BASE/query/nonexistent")
-[ "$code" = 404 ] && ok "unknown job -> 404" || fail "unknown job: got $code"
+code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
+    -H 'Content-Type: application/json' --data '{"query": "authors_with_reviews_over", "param": "abc"}')
+[ "$code" = 422 ] && ok "non-integer threshold -> 422" || fail "bad threshold: got $code"
 
-echo "== backpressure: 30 rapid posts against the bounded queue =="
-wait_drained || fail "queue did not drain before the burst"
-accepted=0; refused=0; retried=""
-for _ in $(seq 1 30); do
-    code=$(curl -s -D "$HDR" -o /dev/null -w '%{http_code}' -X POST "$BASE/query" \
-        -H 'Content-Type: application/json' \
-        --data '{"query": "recommendations_for_user", "param": "108765121"}')
-    if [ "$code" = 202 ]; then accepted=$((accepted + 1)); fi
-    if [ "$code" = 503 ]; then
-        refused=$((refused + 1))
-        [ -z "$retried" ] && retried=$(grep -i '^Retry-After:' "$HDR" | tr -d '\r\n' | awk '{print $2}')
-    fi
-done
-echo "  accepted: $accepted, refused: $refused"
-[ "$refused" -gt 0 ] && ok "backpressure: $refused posts answered 503 (Retry-After: ${retried:-?}s)" \
-    || fail "no 503 in the burst: the queue never filled"
-[ "$accepted" -gt 0 ] || fail "nothing was accepted"
-
-echo "== job state survives an API restart =="
-if [ "${SKIP_RESTART:-0}" = 1 ]; then
-    echo "  skipped (SKIP_RESTART=1)"
-else
-    wait_drained || fail "queue did not drain before the restart test"
-    curl -s -D "$HDR" -o /dev/null -X POST "$BASE/query" \
-        -H 'Content-Type: application/json' --data '{"query": "reviews_of_author", "param": "33280"}'
-    id=$(grep -i '^Location:' "$HDR" | sed 's|.*/||' | tr -d '\r\n')
-    poll "$id" || exit 1
-    before=$(json "d['result']['reviews']")
-    docker compose restart ionize-api >/dev/null 2>&1
-    sleep 2
-    poll "$id" || exit 1
-    after=$(json "d['result']['reviews']")
-    [ "$before" = 24 ] && [ "$after" = "$before" ] \
-        && ok "job $id (reviews=$after) still done and readable after the restart" \
-        || fail "job state after restart: before=$before after=$after"
-fi
-
-wait_drained >/dev/null 2>&1 || true
 printf '\n%s\n' "$([ "$FAILURES" = 0 ] && echo 'all good' || echo "$FAILURES failures")"
 exit $FAILURES
