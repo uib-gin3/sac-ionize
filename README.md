@@ -46,6 +46,92 @@ GB of images) and builds the Spark image on top, adding the Ozone
 connector (plus a jupyter variant for the notebook service).
 
 
+## Architecture
+
+One Ozone cluster stores the data, one Spark cluster computes the graph
+as a batch, and two stateless APIs serve it — everything on a laptop,
+everything in one compose file.
+
+```
+                +------------------------------------+
+                |            the browser             |
+                |   webapp :8000     notebook :8888  |
+                +---------+------------------+-------+
+                          |                  |
+      +-------------------v-----------+  +---v-----------------------+
+      | ionize-api            :8000   |  | spark-notebook   :8888    |
+      | static webapp + spark engine: |  | jupyter + matplotlib; the |
+      | the batch results loaded in   |  | notebook kernel is the    |
+      | memory (~1 ms answers)        |  | driver, client mode       |
+      +---------+---------------------+  +---+-----------------------+
+                |                            | spark://
+                | results                    v
+                | in memory         +------------------------------+
+                |                   | Spark cluster         :7077  |
+                |                   | master + worker-1..3         |
+                |                   | (2 cores, 512 MB executors   |
+                |                   |  each)                       |
+                |                   +---------+--------------------+
+                | fetch (ozone fs -cat)      | RDD job, ofs://
+                v                            v
+      +-----------------------+   +---------------------------------+
+      | ./graph/results       |   | Ozone cluster                   |
+      | the materialized      |   | scm :9876 - om :9874 -          |
+      | graph: edges,         |   | recon :9888                     |
+      | adjacency, counts,    |   | datanode-1 - -2 - -3            |
+      | distributions,        |   | (replication factor 3)          |
+      | ratings, pairs,       |   +---------+-----------------------+
+      | recommendations       |             | ./load-dataset
+      +---------+-------------+             | (ozone fs -put)
+                |                           |
+      +---------+---------------------------+-------------------------+
+      | the repository (bind mounts)                                  |
+      | ./dataset (goodreads CSVs) - ./extra (synthetic reviews)      |
+      | ./graph (job + notebook + results) - ./data (ozone storage)   |
+      +---------+-----------------------------------------------------+
+                | reads the CSVs directly
+      +---------+----------------------+
+      | ionize-api-bash        :8001   |
+      | live engine: cut/awk/sort/     |
+      | uniq over the raw CSVs,        |
+      | no Ozone, no Spark, no state   |
+      +--------------------------------+
+```
+
+| component | role |
+|---|---|
+| `data-init` (one-shot) | prepares `./data` and `./graph` owned by uid 1000 before anything starts |
+| `scm` :9876 | Ozone block manager (safe mode, pipelines) |
+| `om` :9874 | Ozone namespace: volumes, buckets and keys |
+| `recon` :9888 | Ozone monitoring UI |
+| `datanode-1..3` | store the blocks; every key has 3 replicas, one per datanode |
+| `spark-master` :7077/:8080 | Spark scheduler |
+| `spark-worker-1..3` :8081-8083 | run the executors (2 cores, 512 MB each) |
+| `spark-notebook` :8888 | interactive playground: driver in client mode, executors on the workers |
+| `ionize-api` :8000 | static webapp + spark engine: serves the precomputed results |
+| `ionize-api-bash` :8001 | bash engine: the same queries computed live with awk |
+| `./load-dataset`, `./run-graph`, `./api-test`, `./api-test-bash` | host scripts: load, batch, smoke tests |
+
+The flows, in order:
+
+1. `./load-dataset` execs into `om` and puts the 4 CSVs (plus the
+   synthetic extra file) into Ozone with replication 3.
+2. `./run-graph` spark-submits the RDD job: the executors read
+   `ofs://om/goodreads/dataset` and materialize the graph and all its
+   answers to `ofs://om/goodreads/graph/`, which is fetched into
+   `./graph/results/`.
+3. Every query the webapp asks is then answered without the cluster:
+   `ionize-api` serves the precomputed view, `ionize-api-bash` computes
+   the same thing live from the CSV mounts — the engine selector makes
+   the difference measurable.
+4. The notebook drives the same cluster from its own client-mode driver,
+   with the executors on the three workers.
+
+Sized for a laptop: every container has a memory cap and tuned heaps
+(see Design decisions); the batch/serving split and its trade-offs are
+explained in *How the precomputed serving works* (Usage).
+
+
 ## Usage
 
 ### Start
@@ -187,6 +273,73 @@ live with awk in ~5-85 ms):
 
     ./api-test        # spark engine, http://127.0.0.1:8000
     ./api-test-bash   # bash engine, http://127.0.0.1:8001
+
+### How the precomputed serving works
+
+Two steps, offline and online:
+
+1. **Batch (once per dataset refresh)** — `./run-graph` runs the RDD job
+   on the Spark cluster: it reads the raw reviews from Ozone and
+   *materializes* everything anyone anticipated asking — the edge list,
+   the author → reviewers adjacency, per-author review and reviewer
+   counts, both distributions, the rating histograms, the common-edge
+   pairs and the recommendations — saving it all to
+   `ofs://om/goodreads/graph/` and fetching the small files into
+   `./graph/results/`.
+2. **Serving (every request)** — `ionize-api` mounts those files
+   read-only and loads them into process memory at startup; a query is
+   then a dict lookup plus JSON encoding. That is why the spark engine
+   needs no Ozone and no Spark at query time and answers in ~1 ms.
+
+What that buys, and what it doesn't:
+
+- **Fast**: any question already materialized by the batch, plus
+  anything trivially derivable from it in memory — at 114 edges that is
+  essentially anything. A *new kind* of question (3-hop paths,
+  author-pair co-reviewer similarity, ...) is not in the view: it needs
+  either live computation or new batch outputs and a re-run. That is the
+  classic flexibility-vs-speed spectrum: the more you precompute, the
+  faster and more rigid your reads.
+- **Production-verdict**: yes, this is a standard, battle-tested pattern
+  — materialized views, pre-aggregation, the serving layer of a lambda
+  architecture (recommender systems precompute candidate sets exactly
+  like this). What production adds around it:
+  - **freshness** — answers are as fresh as the last batch: new reviews
+    do not appear until a re-run, so the costly operations are exactly
+    the batch recompute plus the serving refresh, plus the staleness
+    window between them; production schedules or triggers the batch
+    (cron/Airflow) and near-real-time needs incremental processing;
+  - **refresh mechanics** — today the API loads results at startup, so
+    after `./run-graph` the container restarts to pick them up; a
+    production version writes versioned outputs and flips a pointer
+    atomically, serving never half-written results;
+  - **serving at scale** — files-in-memory works for KBs; at real scale
+    the serving layer moves to a proper store (Redis, Elasticsearch, a
+    database, Parquet + a query engine) and the API stays the same thin
+    façade.
+
+Against the bash engine the trade-off is explicit:
+
+| | spark engine (precomputed) | bash engine (live) |
+|---|---|---|
+| freshness | as fresh as the last `./run-graph` | always fresh |
+| read cost at 1651 rows | ~1 ms | ~5–85 ms |
+| read cost at 165M rows | still ~O(1) (serving a view) | grows with the data, per request |
+| new data arrives | batch recompute + refresh | nothing to do |
+| complexity | batch + serving layer to keep in sync | one script, no state |
+
+The bash engine is **always live**: it computes from the raw CSVs per
+request, so there is no batch, no staleness window and nothing to
+refresh — but it may not scale: every request pays the full
+O(dataset) pipeline (CPU per query, and concurrent users multiply it),
+while the precomputed path stays O(1) no matter the data size. At 1651
+rows awk answers in ~5–85 ms; at 165M rows the batch + serving pattern
+wins and the shell dies.
+
+One-line summary: precompute turns every *anticipated* query into O(1)
+and moves the cost to ingestion time (batch + refresh); live computes
+anything but pays per query — this repo ships both so the difference is
+measurable.
 
 ### Spark
 
@@ -346,7 +499,8 @@ symmetric difference) in awk, python only as glue (subprocess, names,
 JSON). It needs no Ozone and no Spark: the raw CSVs are read-only mounts.
 On real data, per-click the batch-façade still beats live awk for big
 data — but at this size the shell wins on simplicity, and the timings
-tell the story.
+tell the story. The mechanics of the two-step serving and the full
+spark-vs-bash trade-off: *How the precomputed serving works* (Usage).
 
 The webapp (`web/index.html`, single file, no frameworks, no CDN) is where
 the pickers stop being static lists: "authors with more than N reviews"

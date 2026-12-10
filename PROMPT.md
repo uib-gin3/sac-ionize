@@ -551,3 +551,64 @@ Decisions:
   applying to *every* input file: the space-separated pairs file came
   through as one field per line, so the recommendation program compared
   garbage — fixed by splitting the pair lines by hand inside the awk.
+
+## Interaction 19 - explain the precomputed serving in the README
+
+> Explain how this pre-comptumed works. Can I make any query of the
+> cumputed graph and it will be fast, whould that be OK for a production
+> system? The only constly operation would be to update the graph with
+> new data?
+>
+> yes add th a how the precomputed serviw works, also compare with witht
+> eh bash saying that bash is always live but may not scale.
+
+Decisions:
+
+- New README section *How the precomputed serving works* (Usage, right
+  after the REST API section): the two-step flow (batch materializes the
+  anticipated questions → the API serves a dict lookup), what is fast
+  and what needs a new batch, the production verdict (materialized
+  views / serving layer: freshness management, hot-swap refresh instead
+  of the restart, a proper serving store at scale, versioned outputs),
+  the answer to "is updating the graph the only costly operation" (the
+  batch recompute + serving refresh + the staleness window), and the
+  bash comparison as asked: always live, always fresh, but it may not
+  scale — per-request O(dataset) vs O(1), with a comparison table.
+- Design decisions got a one-line pointer to the section; no code
+  changes — the answers were already implemented in the previous rounds
+  (hot-swap refresh stays a documented future work, today a container
+  restart picks up new batch results).
+
+## Interaction 20 - architecture section with ASCII art
+
+> At the README.md add a section called architecture with an ASCII art
+> and a brief explanation of the architecture and all the containers and
+> components.
+
+Decisions:
+
+- New top-level README section *Architecture* (after Setup, before
+  Usage): one ASCII diagram of both paths — the browser into
+  ionize-api (:8000, webapp + precomputed spark engine) and
+  spark-notebook (:8888, client-mode driver) feeding the Spark cluster
+  (master + 3 workers) whose RDD job runs over ofs:// into the Ozone
+  cluster (scm/om/recon + 3 datanodes, rf 3); the fetched
+  ./graph/results close the loop back to ionize-api, the repository
+  bind mounts (./dataset ./extra ./graph ./data) feed load-dataset and
+  the live awk engine ionize-api-bash (:8001).
+- A components table (all 14 containers + the host scripts) and four
+  numbered flows (load → batch → queries → notebook), closing with the
+  laptop-sizing note and a pointer to *How the precomputed serving
+  works*. No code changes.
+
+## Interaction 21 - ASCII-only diagram
+
+> Use --- and + to make the squares
+
+Decisions:
+
+- The Architecture diagram was redrawn with plain ASCII: `+` corners and
+  tees, `-` horizontals, `|` verticals, `v`/`^` arrowheads — no
+  box-drawing Unicode. During the redraw one column mismatch surfaced
+  and was fixed (the notebook box connectors were one column off from
+  the browser tee and the spark:// run); all lines ≤74 columns.
