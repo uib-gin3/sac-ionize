@@ -612,3 +612,35 @@ Decisions:
   box-drawing Unicode. During the redraw one column mismatch surfaced
   and was fixed (the notebook box connectors were one column off from
   the browser tee and the spark:// run); all lines ≤74 columns.
+
+## Interaction 22 - simplify two paragraphs, fix the README prose
+
+> Simplify those two paragraphs on the README so they are about 3 or 4
+> lines each. [...] Do not use dashes nor ; . Try to do not seem that
+> much of an LLM. Check all the README to fix grammar and spelling
+
+Follow-up answer: the no-dash and no-semicolon rule applies to the two
+rewritten paragraphs only; the rest of the README keeps its punctuation
+and gets grammar and spelling fixes.
+
+Decisions:
+
+- The two Design paragraphs now fit in 4 lines each: the API one (batch
+  results served in about 1 ms, the bash engine answering the same
+  queries live with awk, python as glue) and the webapp one (query
+  driven pickers with verified counts, the per author ratings chart,
+  UIB corporate blue from the BSAI portal). The dropped details live in
+  PROMPT.md (interactions 7 and 18) and in *How the precomputed serving
+  works*.
+- The grammar pass also covered the user's own recent edits, keeping
+  their voice: abstract ("parses", API caps, full sentence), setup
+  final period, the run-graph line wrap, the notebook sentence ("to be
+  able the execute" fixed), "Generated some new data samples", the
+  Observations awk paragraph (amount, a script, pricey, knowing the
+  scale well, keeping the ;) and the bash box arrow exiting through the
+  border column.
+- The Results section had been removed by the user in the meantime: the
+  two dangling references now point at what exists (the generator
+  script for the why of the synthetic reviews, and the API queries plus
+  the notebook for the answers), and the stale "The queries, all jobs:"
+  became "The queries:".
