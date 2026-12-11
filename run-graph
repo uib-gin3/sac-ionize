@@ -4,7 +4,7 @@
 #   1. load the dataset into Ozone (./load-dataset, idempotent)
 #   2. spark-submit the RDD job that builds the author-reviewer graph and
 #      saves the answers under ofs://om/goodreads/graph/
-#   3. fetch the small outputs into ./graph/results/ for the README report
+#   3. fetch the small outputs into ./graph/results/
 #
 # Extra spark-submit arguments are forwarded to the job, e.g.:
 #     ./run-graph --k 2
