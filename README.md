@@ -239,19 +239,19 @@ as a batch, and two stateless APIs serve it.
       +--------------------------------+
 ```
 
-| component                  | role                                                                           |
-|----------------------------|--------------------------------------------------------------------------------|
-| `data-init` (one-shot)     | prepares `./data` and `./graph` owned by uid 1000 before anything starts       |
-| `scm` :9876                | Ozone block manager (safe mode, pipelines) |
-| `om` :9874                 | Ozone namespace: volumes, buckets and keys |
-| `recon` :9888              | Ozone monitoring UI |
-| `datanode-1..3`            | store the blocks (every key has 3 replicas, one per datanode) |
-| `spark-master` :7077/:8080 | Spark scheduler |
-| `spark-worker-1..3` :8081-8083 | run the executors (2 cores, 512 MB each) |
-| `spark-notebook` :8888 | interactive playground: driver in client mode, executors on the workers |
-| `ionize-api` :8000 | static webapp + spark engine: serves the precomputed results |
-| `ionize-api-bash` :8001 | bash engine: the same queries computed live with awk |
-| `./load-dataset`, `./run-graph`, `./api-test`, `./api-test-bash` | host scripts: load, batch, smoke tests |
+| component                                                        | role                                                                           |
+|------------------------------------------------------------------|--------------------------------------------------------------------------------|
+| `data-init` (one-shot)                                           | prepares `./data` and `./graph` owned by uid 1000 before anything starts       |
+| `scm` :9876                                                      | Ozone block manager (safe mode, pipelines)                                     |
+| `om` :9874                                                       | Ozone namespace: volumes, buckets and keys                                     |
+| `recon` :9888                                                    | Ozone monitoring UI                                                            |
+| `datanode-1..3`                                                  | store the blocks (every key has 3 replicas, one per datanode)                  |
+| `spark-master` :7077/:8080                                       | Spark scheduler                                                                |
+| `spark-worker-1..3` :8081-8083                                   | run the executors (2 cores, 512 MB each)                                       |
+| `spark-notebook` :8888                                           | interactive playground: driver in client mode, executors on the workers        |
+| `ionize-api` :8000                                               | static webapp + spark engine: serves the precomputed results                   |
+| `ionize-api-bash` :8001                                          | bash engine: the same queries computed live with awk                           |
+| `./load-dataset`, `./run-graph`, `./api-test`, `./api-test-bash` | host scripts: load, batch, smoke tests                                         |
 
 The flows, in order:
 
