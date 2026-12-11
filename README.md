@@ -159,10 +159,12 @@ The API (`ionize-api`) serves the batch results the RDD job fetched into
 1 ms. `ionize-api-bash` answers the same queries live from the raw CSVs
 with awk (Python as glue).
 
-The webapp (`web/index.html`, no frameworks, one file) fills the pickers
-from queries (authors with more than N reviews, users sharing K common
-edges, verified counts) and charts each author's ratings from 0 to 5 stars. The
-CSS is UIB corporate blue from the BSAI portal.
+The webapp (`web/index.html`, no frameworks, one file) loads the author
+lists from /authors and answers on button click: Q1 the reviewers of an
+author plus the whole graph reviewers per author histogram, Q2 the review
+count of an author with its ratings chart from 0 to 5 stars, and the
+query driven recommendations picker with verified counts. The CSS is UIB
+corporate blue from the BSAI portal.
 
 Sized for a 16 GB laptop: `OZONE_HEAPSIZE` 1 GB per Ozone role, 512 MB
 Spark daemons, 512 MB driver/executors, and `mem_limit` = `memswap_limit`

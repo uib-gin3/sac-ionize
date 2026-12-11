@@ -644,3 +644,58 @@ Decisions:
   script for the why of the synthetic reviews, and the API queries plus
   the notebook for the answers), and the stale "The queries, all jobs:"
   became "The queries:".
+
+## Interaction 23 - the Q1 chart and the Q1/Q2 inversion
+
+> I would like some kind of chart that answers: "What is the distribution
+> of reviewers per author?" to put in the webapp. What would you suggest?
+
+Follow-up: remove the filter, rename the button to "Find reviewers", make
+the first question "How many reviewers (not reviews) does an author have",
+make the second one "Count reviews", because inverting the cards aligns
+them better with the assignment.
+
+Decisions:
+
+- The first card is now Q1. The threshold picker (authors with more than
+  N reviews) is gone, the button reads "Find reviewers", and one click
+  answers reviewers_of_author for the selection and draws the whole graph
+  reviewers per author histogram (reviewers_distribution) on a second
+  canvas, each answer with its own timing line.
+- The ratings card became Q2 ("Count reviews"): the big number is the
+  review count, the reviewer list moved to the Q1 card, the ratings chart
+  is untouched.
+- A clipped histogram (distribution bars starting at the picker threshold)
+  was discussed and dropped together with the filter: no author reaches
+  3 distinct reviewers, so the clip only produced empty charts.
+- Both author dropdowns load on page load from /authors, a name list of
+  the ionize-api origin (the bash engine has no /authors route), so the
+  "nothing runs on load" rule now covers the assignment queries only.
+- authors_with_reviews_over stays in both APIs and both test scripts: a
+  correct query that the webapp no longer calls. Only web/index.html
+  changed, plus this README paragraph and this log entry.
+
+## Interaction 24 - suggested authors in the Q1 and Q2 cards
+
+> Suggest under question 1 and question 2 who to select to make the
+> response interesting. On the first question suggest one author with 1
+> reviewer and another one with two reviewers. On the second chart suggest
+> one author with all the reviews at the same stars and another one that
+> has reviews with different amounts of stars.
+
+Decisions:
+
+- Reading "1 / 2 reviews" as the bars of the Q1 histogram, that is,
+  distinct reviewers: no author has fewer than 9 reviews. The Q1 pair is
+  Dav Pilkey and L.J. Shen (the only authors with 2 distinct reviewers)
+  plus J.K. Rowling (9 reviews, 1 reviewer) for the other extreme.
+- Q2 suggests Amy Poehler (20 reviews, every one 1 star, the flattest
+  chart) and Dav Pilkey again (12x1 star and 12x5 star, the polarized
+  split the API docstring already cites).
+- The names are buttons styled as inline links (button.pick with
+  data-select, data-btn and data-id): one delegated click handler sets
+  the card's select and fires its query button, guarded so a click
+  before /authors resolves is a no-op.
+- The suggestions are hardcoded to this dataset's results: a regenerated
+  dataset would make them stale.
+- Only web/index.html changed.
