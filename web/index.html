@@ -260,7 +260,7 @@ async function ask(query, param, res, render) {
 /* ---- widget 1: Q1 — the reviewers of an author, plus the whole-graph
  * distribution of reviewers per author, both on the same click ---- */
 
-function drawDistribution(res) {
+function drawDistribution(res, authorN) {
   const cv = $("hist"), ctx = cv.getContext("2d"), p = palette();
   cv.hidden = false;
   ctx.clearRect(0, 0, cv.width, cv.height);
@@ -270,7 +270,7 @@ function drawDistribution(res) {
   const slotW = (W - 2 * pad) / rows.length, bw = Math.min(slotW - 10, 90);
   rows.forEach((r, i) => {
     const x0 = pad + i * slotW, bH = Math.round(plotH * r.entities / peak);
-    ctx.fillStyle = p.blue;
+    ctx.fillStyle = authorN != null && r.n === authorN ? p.blue : p.border;
     ctx.fillRect(x0 + (slotW - bw) / 2, pad + plotH - bH, bw, bH);
     ctx.fillStyle = p.text;
     ctx.font = "11px Arial";
@@ -304,8 +304,10 @@ async function fillAuthors() {
 }
 
 $("btn1").onclick = async () => {
+  let authorN = null;
   await ask("reviewers_of_author", $("author1").value, $("res1"), d => {
     const a = d.result;
+    authorN = a.distinct_reviewers;
     const who = a.reviewers.map(u => `${u.name || u.id} (${u.id})`).join(", ");
     $("res1").innerHTML =
       `<span class="big">${a.distinct_reviewers}</span> distinct reviewer${a.distinct_reviewers === 1 ? "" : "s"} for ` +
@@ -315,9 +317,10 @@ $("btn1").onclick = async () => {
   await ask("reviewers_distribution", null, $("res1h"), d => {
     const r = d.result;
     if (!r.histogram.length) { $("res1h").textContent = r.note || "no distribution"; return; }
-    drawDistribution(r);
+    drawDistribution(r, authorN);
     $("res1h").innerHTML = `<b>${r.n_entities}</b> authors: distinct reviewers ` +
-      `per author, min ${r.min}, median ${r.median}, mean ${r.mean}, max ${r.max}`;
+      `per author, min ${r.min}, median ${r.median}, mean ${r.mean}, max ${r.max}` +
+      (authorN != null ? " · dark bar: the selected author" : "");
   });
 };
 
